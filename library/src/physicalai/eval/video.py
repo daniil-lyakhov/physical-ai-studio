@@ -347,6 +347,7 @@ def _overlay_caption(frame: np.ndarray, caption: str) -> np.ndarray:
 
     line_height = int(draw.textbbox((0, 0), "Ayg", font=font)[3]) + 6
     bar_height = line_height * len(lines) + 10
+    bar_height += (height + bar_height) % 2  # libx264/yuv420p needs even height
 
     canvas = Image.new("RGB", (width, height + bar_height), color=(0, 0, 0))
     canvas.paste(image, (0, 0))
