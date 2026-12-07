@@ -1,0 +1,26 @@
+# G5: INT4 weights + INT8 activations, aligned scope, rotation block 64.
+# Run from the repo root: env/bin/python pi05_quant_rank.py int8_research/g5_w4a8.toml
+task_suite = "libero_10"
+num_episodes = 10
+seed = 42
+alpha = 0.1
+out_dir = "int8_research/runs"
+gpus = [0, 1, 2, 3]
+
+[[run]]
+name = "fp"
+
+[[run]]
+name = "g5_quantvla_w4a8"
+method = "quantvla"
+weight_bits = 4
+act_bits = 8
+block_size = 64
+aligned = true
+
+[[run]]
+name = "g5_omega_w4a8"
+method = "omega_qvla"
+w_bits = 4
+a_bits = 8
+block = 64

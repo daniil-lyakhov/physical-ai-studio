@@ -50,6 +50,7 @@ from qvla.quantization import SUPPORTED_BITS, apply_gates, quantize_rows  # noqa
 from physicalai.benchmark.gyms import LiberoBenchmark  # noqa: E402
 from physicalai.data import Observation  # noqa: E402
 from physicalai.policies.pi05 import Pi05  # noqa: E402
+from pi05_quant_scope import ALIGNED_RE  # noqa: E402
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 
@@ -158,10 +159,16 @@ def calibrate(policy: Pi05, frames: list[Observation]) -> dict[str, dict[int, to
     }
 
 
-def quantize(policy: Pi05, target_avg_bits: float = 4.0, max_prune_ratio: float = 0.01) -> None:
-    """QVLA calibrate + greedy bit allocation (cached per params, delete to recalibrate) + apply gates in place."""
+def quantize(policy: Pi05, target_avg_bits: float = 4.0, max_prune_ratio: float = 0.01, aligned: bool = False) -> None:
+    """QVLA calibrate + greedy bit allocation (cached per params, delete to recalibrate) + apply gates in place.
+
+    ``aligned``: quantize ``pi05_quant_scope.ALIGNED_RE`` layers instead of TARGET_RE (drops the vision tower).
+    """
+    global TARGET_RE  # noqa: PLW0603  one quantize() per process
+    if aligned:
+        TARGET_RE = re.compile(ALIGNED_RE)
     policy.requires_grad_(False)
-    gates = Path(f"qvla_gates_pi05_libero_w{target_avg_bits:g}_p{max_prune_ratio:g}.json")
+    gates = Path(f"qvla_gates_pi05_libero_w{target_avg_bits:g}_p{max_prune_ratio:g}{'_aligned' * aligned}.json")
     with FileLock(f"{gates}.lock"):  # concurrent same-params runs: one calibrates, the rest reuse
         if not gates.exists():
             proxies = calibrate(policy, calib_frames())

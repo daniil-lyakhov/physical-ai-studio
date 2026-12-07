@@ -1,0 +1,26 @@
+# G4: INT8 weights + INT8 activations, aligned scope. NNCF/QVLA are weight-only, so not in this group.
+# Run from the repo root: env/bin/python pi05_quant_rank.py int8_research/g4_w8a8.toml
+task_suite = "libero_10"
+num_episodes = 10
+seed = 42
+alpha = 0.1
+out_dir = "int8_research/runs"
+gpus = [0, 1, 2, 3]
+
+[[run]]
+name = "fp"
+
+[[run]]
+name = "g4_quantvla_w8a8"
+method = "quantvla"
+weight_bits = 8
+act_bits = 8
+block_size = 64
+aligned = true
+
+[[run]]
+name = "g4_omega_w8a8"
+method = "omega_qvla"
+w_bits = 8
+a_bits = 8
+block = 64

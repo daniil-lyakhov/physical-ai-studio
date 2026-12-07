@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import io
 import logging
+import re
 from typing import Any
 
 import nncf
@@ -31,11 +32,13 @@ from lerobot.datasets.lerobot_dataset import LeRobotDatasetMetadata
 from nncf import BackupMode, CompressWeightsMode, SensitivityMetric
 from nncf.torch.function_hook import get_hook_storage
 from nncf.torch.function_hook.hook_executor_mode import FunctionHookMode
+from nncf.torch.model_creation import wrap_model
 from PIL import Image
 
 from physicalai.benchmark.gyms import LiberoBenchmark
 from physicalai.data import Observation
 from physicalai.policies.pi05 import Pi05
+from pi05_quant_scope import ALIGNED_RE
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 
@@ -78,8 +81,11 @@ def calib_frames(files: range) -> list[Observation]:
     return frames
 
 
-def quantize(policy: Pi05, mode: str = CompressWeightsMode.INT8_ASYM.value, **kwargs: Any) -> None:
-    """Compress ``policy.model`` in place; ``kwargs`` are ``nncf.compress_weights`` args, enums as their string values."""
+def quantize(policy: Pi05, mode: str = CompressWeightsMode.INT8_ASYM.value, aligned: bool = False, **kwargs: Any) -> None:
+    """Compress ``policy.model`` in place; ``kwargs`` are ``nncf.compress_weights`` args, enums as their string values.
+
+    ``aligned``: compress only ``pi05_quant_scope.ALIGNED_RE`` layers (default: every weight but the patch embedding).
+    """
     mode = CompressWeightsMode(mode)
     for key, enum in (("sensitivity_metric", SensitivityMetric), ("backup_mode", BackupMode)):
         if key in kwargs:
@@ -87,10 +93,22 @@ def quantize(policy: Pi05, mode: str = CompressWeightsMode.INT8_ASYM.value, **kw
     # INT8 only needs one sample to trace the model.
     frames = calib_frames(CALIB_FILES if mode in {CompressWeightsMode.INT4_ASYM, CompressWeightsMode.INT4_SYM} else CALIB_FILES[:1])
     calib = [policy._preprocessor(f.to(policy.device).to_dict()) for f in frames]  # noqa: SLF001
-    print(f"[nncf] mode={mode.value} {kwargs} on {len(calib)} calib frames", flush=True)
-    # SigLIP casts pixels to patch_embedding.weight.dtype, which compression turns into uint8.
-    kwargs.setdefault("ignored_scope", nncf.IgnoredScope(patterns=[".*patch_embedding.*"]))
-    model = policy.model = compress(policy.model, calib, mode=mode, **kwargs)
+    print(f"[nncf] mode={mode.value} aligned={aligned} {kwargs} on {len(calib)} calib frames", flush=True)
+    model = policy.model
+    if aligned:
+        # Op node names drop ModuleList indices, so match on the traced weight node feeding each op instead.
+        model = wrap_model(model, example_input=(calib[0],), trace_parameters=True)
+        graph = model.get_graph()
+        ignored = []
+        for node in graph.get_all_nodes():
+            weights = [p.node_name for p in graph.get_previous_nodes(node) if p.node_name.endswith(".weight")]
+            if weights and not re.match(ALIGNED_RE, weights[0].removesuffix(".weight")):
+                ignored.append(node.node_name)
+        kwargs["ignored_scope"] = nncf.IgnoredScope(names=ignored)
+    else:
+        # SigLIP casts pixels to patch_embedding.weight.dtype, which compression turns into uint8.
+        kwargs.setdefault("ignored_scope", nncf.IgnoredScope(patterns=[".*patch_embedding.*"]))
+    model = policy.model = compress(model, calib, mode=mode, **kwargs)
 
     # NNCF decompresses weights only inside the wrapped forward(); the policy calls predict_action_chunk directly.
     predict = model.predict_action_chunk

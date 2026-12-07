@@ -14,7 +14,7 @@ Then QuantVLA ATM/OHB calibration on the action expert (stats via NNCF hooks):
   - FP pass and quantized pass record per-layer pre-softmax logit std per head
     and o_proj output RMS on the same frames/noise
   - alpha = clamp(std_fp / std_q), beta = clamp(rms_fp / rms_q) (QuantVLA rules)
-  - alpha folded into expert q_proj rows (commutes with RoPE), beta into o_proj
+  - alpha scales expert q_proj outputs per head (commutes with RoPE), beta o_proj outputs (forward hooks)
 
 Run with a CUDA env that has physicalai-train[libero,nncf] installed::
 
@@ -44,6 +44,7 @@ from gr00t.quantization import DuQuantConfig, DuQuantLinear, select_targets, wra
 from physicalai.benchmark.gyms import LiberoBenchmark  # noqa: E402
 from physicalai.gyms import create_libero_gyms  # noqa: E402
 from physicalai.policies.pi05 import Pi05  # noqa: E402
+from pi05_quant_scope import ALIGNED_RE  # noqa: E402
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 
@@ -155,12 +156,16 @@ def atm_factors(fp: dict[str, list[torch.Tensor]], q: dict[str, list[torch.Tenso
 
 @torch.no_grad()
 def apply_atm(expert: torch.nn.Module, factors: list[dict]) -> None:
-    """Fold alpha into q_proj rows per head (RoPE is per-head linear) and beta into o_proj (no bias)."""
+    """Scale q_proj outputs per head by alpha (RoPE is per-head linear) and o_proj outputs by beta.
+
+    Output hooks instead of folding into weights, so it also works when q/o_proj are DuQuantLinear (aligned).
+    """
     for layer, f in zip(expert.layers, factors, strict=True):
         attn = layer.self_attn
-        w = attn.q_proj.weight
-        w.view(len(f["all"]), attn.head_dim, -1).mul_(torch.tensor(f["all"], device=w.device, dtype=w.dtype)[:, None, None])
-        attn.o_proj.weight.mul_(f["beta"])
+        alpha = torch.tensor(f["all"]).repeat_interleave(attn.head_dim)
+        attn.q_proj.register_forward_hook(lambda _m, _a, y, s=alpha: y * s.to(y))
+        if f["beta"] != 1.0:
+            attn.o_proj.register_forward_hook(lambda _m, _a, y, b=f["beta"]: y * b)
 
 
 def calib_frames(policy: Pi05) -> list:
@@ -191,14 +196,18 @@ def predict_frames(policy: Pi05, frames: list) -> None:
             policy.predict_action_chunk(obs.to(policy.device))
 
 
-def quantize(policy: Pi05, atm: bool = True, **duquant: object) -> None:
+def quantize(policy: Pi05, atm: bool = True, aligned: bool = False, **duquant: object) -> None:
     """DuQuant the model (``duquant`` overrides QCFG), then optionally ATM/OHB-calibrate the action expert.
 
+    ``aligned``: quantize ``pi05_quant_scope.ALIGNED_RE`` layers (adds expert attention) instead of INCLUDE.
     Rotation pack and ATM factors are cached under a hash of the merged config.
     """
+    global INCLUDE  # noqa: PLW0603  one quantize() per process
+    if aligned:
+        INCLUDE = ALIGNED_RE
     cfg = QCFG | duquant
     # atm in the key too: parallel atm on/off runs must not write the same pack files at once.
-    key = json.dumps(cfg | {"atm": atm}, sort_keys=True).encode()
+    key = json.dumps(cfg | {"atm": atm} | ({"aligned": True} if aligned else {}), sort_keys=True).encode()
     tag = f"w{cfg['weight_bits']}a{cfg['act_bits']}_{hashlib.md5(key).hexdigest()[:8]}"
     qcfg = DuQuantConfig(**cfg, pack_dir=f"duquant_packed_pi05_libero_{tag}")
     if not atm:

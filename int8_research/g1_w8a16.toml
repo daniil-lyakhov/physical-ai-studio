@@ -1,0 +1,37 @@
+# G1: INT8 weight-only, per-output-channel, aligned scope (LLM + expert q/k/v/o/gate/up/down, pi05_quant_scope.py).
+# Run from the repo root: env/bin/python pi05_quant_rank.py int8_research/g1_w8a16.toml
+# All groups share out_dir: fp and noise.pt are computed once; runs already in out_dir are skipped.
+task_suite = "libero_10"
+num_episodes = 10
+seed = 42
+alpha = 0.1
+out_dir = "int8_research/runs"
+gpus = [0, 1, 2, 3]
+
+[[run]]
+name = "fp"
+
+[[run]]
+name = "g1_nncf_int8_sym"        # RTN
+method = "nncf_wc"
+mode = "int8_sym"
+aligned = true
+
+[[run]]
+name = "g1_qvla_w8"              # sensitivity-allocated {0,4,8,16} bits, avg 8
+method = "qvla"
+target_avg_bits = 8.0
+aligned = true
+
+[[run]]
+name = "g1_quantvla_w8"          # DuQuant rotations + ATM, activations FP
+method = "quantvla"
+weight_bits = 8
+act_bits = 0
+aligned = true
+
+[[run]]
+name = "g1_omega_w8"             # GPTQ, activations at int16 (~FP)
+method = "omega_qvla"
+w_bits = 8
+a_bits = 16
