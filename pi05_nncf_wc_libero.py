@@ -18,37 +18,27 @@ Here it gets `policy.model` (Pi05Model, eval forward = action chunk) and preproc
 from __future__ import annotations
 
 import argparse
-import io
 import logging
 import re
 from typing import Any
 
 import nncf
-import numpy as np
-import pyarrow.parquet as pq
 import torch
-from huggingface_hub import hf_hub_download
-from lerobot.datasets.lerobot_dataset import LeRobotDatasetMetadata
 from nncf import BackupMode, CompressWeightsMode, SensitivityMetric
 from nncf.quantization.algorithms.weight_compression.awq import AWQ
 from nncf.torch.function_hook import get_hook_storage
 from nncf.torch.function_hook.hook_executor_mode import FunctionHookMode
 from nncf.torch.model_creation import wrap_model
-from PIL import Image
 
 from physicalai.benchmark.gyms import LiberoBenchmark
-from physicalai.data import Observation
 from physicalai.policies.pi05 import Pi05
+import calibration
 from pi05_quant_scope import ALIGNED_RE
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 
 CHECKPOINT = "lerobot/pi05_libero_finetuned_v044"
 SEED = 42
-CALIB_REPO = "HuggingFaceVLA/libero"
-# Episodes of task_index 0..9 (libero_10) live in data files 0..~145 (see pi05_qvla_libero.py).
-CALIB_FILES = range(0, 140, 10)
-FRAMES_PER_FILE = 8  # 14 files x 8 = 112 frames
 MODES = [CompressWeightsMode.INT8_ASYM, CompressWeightsMode.INT8_SYM, CompressWeightsMode.INT4_ASYM, CompressWeightsMode.INT4_SYM]
 
 _get_awq_data = AWQ._get_awq_data  # noqa: SLF001
@@ -79,26 +69,6 @@ def compress(model: torch.nn.Module, calib: list[Any], **kwargs: Any) -> torch.n
     return nncf.compress_weights(model, dataset=nncf.Dataset(calib, lambda x: (x,)), **kwargs)
 
 
-def calib_frames(files: range) -> list[Observation]:
-    """FRAMES_PER_FILE evenly spaced LeRobot LIBERO frames per data file, as batched Observations like LiberoGym's."""
-    task_of = {i: s for s, i in LeRobotDatasetMetadata(CALIB_REPO).tasks.task_index.items()}
-    frames = []
-    for k in files:
-        path = hf_hub_download(CALIB_REPO, f"data/chunk-000/file-{k:03d}.parquet", repo_type="dataset")
-        table = pq.read_table(path)
-        for row in table.take(np.linspace(0, table.num_rows - 1, FRAMES_PER_FILE).astype(int)).to_pylist():
-            images = {
-                cam: torch.from_numpy(np.array(Image.open(io.BytesIO(row[f"observation.images.{cam}"]["bytes"]))))
-                .permute(2, 0, 1)[None]
-                .float()
-                / 255.0
-                for cam in ("image", "image2")
-            }
-            state = torch.tensor(row["observation.state"])[None]
-            frames.append(Observation(images=images, state=state, task=[task_of[row["task_index"]]]))
-    return frames
-
-
 def quantize(policy: Pi05, mode: str = CompressWeightsMode.INT8_ASYM.value, aligned: bool = False, **kwargs: Any) -> None:
     """Compress ``policy.model`` in place; ``kwargs`` are ``nncf.compress_weights`` args, enums as their string values.
 
@@ -109,7 +79,7 @@ def quantize(policy: Pi05, mode: str = CompressWeightsMode.INT8_ASYM.value, alig
         if key in kwargs:
             kwargs[key] = enum(kwargs[key])
     # INT8 only needs one sample to trace the model.
-    frames = calib_frames(CALIB_FILES if mode in {CompressWeightsMode.INT4_ASYM, CompressWeightsMode.INT4_SYM} else CALIB_FILES[:1])
+    frames = calibration.frames(calibration.N if mode in {CompressWeightsMode.INT4_ASYM, CompressWeightsMode.INT4_SYM} else 1)
     calib = [policy._preprocessor(f.to(policy.device).to_dict()) for f in frames]  # noqa: SLF001
     print(f"[nncf] mode={mode.value} aligned={aligned} {kwargs} on {len(calib)} calib frames", flush=True)
     model = policy.model

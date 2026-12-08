@@ -10,27 +10,21 @@
   - PaliGemma LLM: runtime DuQuant svd_hadamard W4A4.
   - Vision tower, norms, embeddings, action/time projections stay FP.
 
-Calibration data comes from the LeRobot LIBERO dataset (HuggingFaceVLA/libero, libero_10
-portion) instead of an openpi obs dump. Run with an env that has physicalai-train[libero] installed::
+Calibration data comes from the LeRobot LIBERO dataset (calibration.py) instead of an openpi obs dump. Run with an env that has physicalai-train[libero] installed::
 
     python pi05_omega_qvla_libero.py
 """
 
 from __future__ import annotations
 
-import io
 import logging
 import sys
 from collections import defaultdict
 
-import numpy as np
-import pyarrow.parquet as pq
 import torch
 from filelock import FileLock
-from huggingface_hub import hf_hub_download
-from lerobot.datasets.lerobot_dataset import LeRobotDatasetMetadata
-from PIL import Image
 
+import calibration
 from pi05_quant_scope import VLA_Q_ROOT
 
 sys.path.insert(0, f"{VLA_Q_ROOT}/Omega-QVLA")
@@ -42,7 +36,6 @@ from gr00t.quantization.gptq_layers import gptq_quantize_weight  # noqa: E402
 from tools.build_pi05_a2lite_gptq_perstep import build_a2lite_rotation  # noqa: E402
 
 from physicalai.benchmark.gyms import LiberoBenchmark  # noqa: E402
-from physicalai.data import Observation  # noqa: E402
 from physicalai.policies.pi05 import Pi05  # noqa: E402
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -58,11 +51,9 @@ EXPERT_RE = r".*paligemma_with_expert\.gemma_expert\.model\.layers\.[0-9]+\..*\.
 PALI_RE = r".*paligemma_with_expert\.paligemma\.model\.language_model\.layers\.[0-9]+\..*\.(q_proj|k_proj|v_proj|o_proj|gate_proj|up_proj|down_proj).*"
 EXCLUDE = r"(?:^|\.)(vision_tower|vision_model|embeddings|embed_tokens|norm|layernorm|lm_head)(?:\.|$)"
 
-CALIB_REPO = "HuggingFaceVLA/libero"
-# Episodes 0..378 (task_index 0..9) are libero_10 and live in data files 0..~145. Files are read
-# directly (~100 MB each, images embedded) because the repo's meta/episodes file_index is stale,
-# which breaks LeRobotDataset(episodes=...). 10 files -> 10 frames (builder default: 10 samples).
-CALIB_FILES = range(0, 140, 14)
+# First frames of the shared calibration set; builder default --max-samples 10. Not 512: build_expert_pack keeps every
+# expert activation of every denoising step in host RAM (~0.4 GB per frame).
+CALIB_N = 10
 
 
 def install_step_context(model: torch.nn.Module) -> int:
@@ -77,27 +68,6 @@ def install_step_context(model: torch.nn.Module) -> int:
 
     model.denoise_step = denoise_step
     return n
-
-
-def calib_frames() -> list[Observation]:
-    """Middle frame of each CALIB_FILES data file, as batched Observations matching LiberoGym output."""
-    task_of = {i: s for s, i in LeRobotDatasetMetadata(CALIB_REPO).tasks.task_index.items()}
-    frames = []
-    for i, k in enumerate(CALIB_FILES, 1):
-        print(f"[calib] frame {i}/{len(CALIB_FILES)} (data file {k})", flush=True)
-        path = hf_hub_download(CALIB_REPO, f"data/chunk-000/file-{k:03d}.parquet", repo_type="dataset")
-        table = pq.read_table(path)
-        row = table.slice(table.num_rows // 2, 1).to_pylist()[0]
-        images = {
-            cam: torch.from_numpy(np.array(Image.open(io.BytesIO(row[f"observation.images.{cam}"]["bytes"]))))
-            .permute(2, 0, 1)[None]
-            .float()
-            / 255.0
-            for cam in ("image", "image2")
-        }
-        state = torch.tensor(row["observation.state"])[None]
-        frames.append(Observation(images=images, state=state, task=[task_of[row["task_index"]]]))
-    return frames
 
 
 def predict_frames(policy: Pi05, frames: list) -> None:
@@ -164,7 +134,7 @@ def build_expert_pack(
 
 def quantize(policy: Pi05, w_bits: int = 4, a_bits: int = 4, block: int = 64, act_pct: float = 99.9) -> None:
     """Expert: GPTQ-pack per-step. PaliGemma: runtime DuQuant svd_hadamard. Packs are keyed by the params."""
-    tag = f"w{w_bits}a{a_bits}_b{block}_p{act_pct:g}"
+    tag = f"w{w_bits}a{a_bits}_b{block}_p{act_pct:g}_{calibration.tag(CALIB_N)}"
     expert_pack = f"omega_qvla_pi05_libero_expert_{tag}.pt"
     model = policy.model
     expert = [n for n, _ in select_targets(model, include_regex=EXPERT_RE, exclude_regex=EXCLUDE)]
@@ -174,7 +144,7 @@ def quantize(policy: Pi05, w_bits: int = 4, a_bits: int = 4, block: int = 64, ac
     print(f"[quant] {len(expert)} expert + {len(pali)} PaliGemma layers", flush=True)
     n_steps = install_step_context(model)
     print("[quant] loading calibration frames", flush=True)
-    frames = calib_frames()
+    frames = calibration.frames(CALIB_N)
     print("[quant] building expert pack", flush=True)
     gcfg = GptqConfig(enabled=True, path=expert_pack, weight_bits=w_bits, act_bits=a_bits, missing="error")
     with FileLock(f"{expert_pack}.lock"):  # same-params runs: write + read of the pack must not interleave

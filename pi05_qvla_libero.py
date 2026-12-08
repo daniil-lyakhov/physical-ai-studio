@@ -22,7 +22,6 @@ Run with the CUDA env that has physicalai-train[libero] installed::
 
 from __future__ import annotations
 
-import io
 import json
 import logging
 import math
@@ -31,15 +30,11 @@ import sys
 import types
 from pathlib import Path
 
-import numpy as np
-import pyarrow.parquet as pq
 import torch
 from filelock import FileLock
-from huggingface_hub import hf_hub_download
-from lerobot.datasets.lerobot_dataset import LeRobotDatasetMetadata
-from PIL import Image
 from torch.nn import functional as F
 
+import calibration
 from pi05_quant_scope import ALIGNED_RE, VLA_Q_ROOT
 
 sys.path.insert(0, f"{VLA_Q_ROOT}/QVLA/openvla-oft")
@@ -73,33 +68,6 @@ def target_modules(model: torch.nn.Module) -> dict[str, torch.nn.Linear]:
 
 # QVLA hardcodes OpenVLA prefixes here; apply_gates looks it up at call time.
 qvla.quantization.target_modules = target_modules
-
-CALIB_REPO = "HuggingFaceVLA/libero"
-# Episodes of task_index 0..9 (libero_10) live in data files 0..~145; read directly (see pi05_omega_qvla_libero.py).
-CALIB_FILES = range(0, 140, 5)
-FRAMES_PER_FILE = 8  # 28 files x 8 = 224 frames (QVLA uses 512)
-
-
-def calib_frames() -> list[Observation]:
-    """FRAMES_PER_FILE evenly spaced frames per CALIB_FILES data file, as batched Observations like LiberoGym's."""
-    task_of = {i: s for s, i in LeRobotDatasetMetadata(CALIB_REPO).tasks.task_index.items()}
-    frames = []
-    for i, k in enumerate(CALIB_FILES, 1):
-        print(f"[calib] data file {i}/{len(CALIB_FILES)}", flush=True)
-        path = hf_hub_download(CALIB_REPO, f"data/chunk-000/file-{k:03d}.parquet", repo_type="dataset")
-        table = pq.read_table(path)
-        for row in table.take(np.linspace(0, table.num_rows - 1, FRAMES_PER_FILE).astype(int)).to_pylist():
-            images = {
-                cam: torch.from_numpy(np.array(Image.open(io.BytesIO(row[f"observation.images.{cam}"]["bytes"]))))
-                .permute(2, 0, 1)[None]
-                .float()
-                / 255.0
-                for cam in ("image", "image2")
-            }
-            state = torch.tensor(row["observation.state"])[None]
-            frames.append(Observation(images=images, state=state, task=[task_of[row["task_index"]]]))
-    return frames
-
 
 def calibrate(policy: Pi05, frames: list[Observation]) -> dict[str, dict[int, torch.Tensor]]:
     """QVLA action-sensitivity proxies {name: {bit: (out_features,)}} for every TARGET_RE Linear reached by dA."""
@@ -169,10 +137,10 @@ def quantize(policy: Pi05, target_avg_bits: float = 4.0, max_prune_ratio: float 
     if aligned:
         TARGET_RE = re.compile(ALIGNED_RE)
     policy.requires_grad_(False)
-    gates = Path(f"qvla_gates_pi05_libero_w{target_avg_bits:g}_p{max_prune_ratio:g}{'_aligned' * aligned}.json")
+    gates = Path(f"qvla_gates_pi05_libero_w{target_avg_bits:g}_p{max_prune_ratio:g}{'_aligned' * aligned}_{calibration.tag()}.json")
     with FileLock(f"{gates}.lock"):  # concurrent same-params runs: one calibrates, the rest reuse
         if not gates.exists():
-            proxies = calibrate(policy, calib_frames())
+            proxies = calibrate(policy, calibration.frames())
             print(f"[alloc] {len(proxies)} layers -> {target_avg_bits:g} avg bits", flush=True)
             assignment, stats = greedy_allocate(proxies, list(SUPPORTED_BITS), target_avg_bits, max_prune_ratio)
             gates.write_text(json.dumps({"assign": assignment, "stats": stats}))

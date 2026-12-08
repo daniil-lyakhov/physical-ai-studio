@@ -10,7 +10,7 @@ Mirrors QuantVLA's run_quantvla.sh layout on Pi0.5:
   - Vision tower, norms, action/time projections stay FP
 
 Then QuantVLA ATM/OHB calibration on the action expert (stats via NNCF hooks):
-  - FP rollouts collect LIBERO calibration frames
+  - LeRobot LIBERO calibration frames (calibration.py)
   - FP pass and quantized pass record per-layer pre-softmax logit std per head
     and o_proj output RMS on the same frames/noise
   - alpha = clamp(std_fp / std_q), beta = clamp(rms_fp / rms_q) (QuantVLA rules)
@@ -37,6 +37,7 @@ from nncf.tensor import Tensor
 from nncf.torch.function_hook import register_pre_function_hook, wrap_model
 from nncf.torch.function_hook.statistics.aggregator import StatisticCollectorModule
 
+import calibration
 from pi05_quant_scope import ALIGNED_RE, VLA_Q_ROOT
 
 sys.path.insert(0, f"{VLA_Q_ROOT}/QuantVLA")
@@ -44,7 +45,6 @@ sys.path.insert(0, f"{VLA_Q_ROOT}/QuantVLA")
 from gr00t.quantization import DuQuantConfig, DuQuantLinear, select_targets, wrap_duquant  # noqa: E402
 
 from physicalai.benchmark.gyms import LiberoBenchmark  # noqa: E402
-from physicalai.gyms import create_libero_gyms  # noqa: E402
 from physicalai.policies.pi05 import Pi05  # noqa: E402
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -75,8 +75,6 @@ INCLUDE = (
 EXCLUDE = r"vision"
 
 # ATM/OHB calibration, same clamps as QuantVLA tools/calibrate_atm_dit.py.
-CALIB_FRAMES_PER_TASK = 3  # x10 libero_10 tasks = 30 frames (QuantVLA uses 32)
-CALIB_STRIDE = 20  # env steps between kept frames
 ALPHA_MIN, ALPHA_MAX, ALPHA_NEUTRAL = 0.7, 1.4, 0.02
 BETA_LOG_CLAMP, BETA_NEUTRAL = 0.30, 0.03
 
@@ -169,26 +167,6 @@ def apply_atm(expert: torch.nn.Module, factors: list[dict]) -> None:
             attn.o_proj.register_forward_hook(lambda _m, _a, y, b=f["beta"]: y * b)
 
 
-def calib_frames(policy: Pi05) -> list:
-    """Roll the FP policy on each LIBERO task, keep every CALIB_STRIDE-th observation."""
-    frames = []
-    gyms = create_libero_gyms(TASK_SUITE)
-    for t, gym in enumerate(gyms, 1):
-        print(f"[calib] collecting frames: task {t}/{len(gyms)}", flush=True)
-        obs, _ = gym.reset(seed=SEED)
-        policy.reset()
-        for step in range(CALIB_FRAMES_PER_TASK * CALIB_STRIDE):
-            if step % CALIB_STRIDE == 0:
-                frames.append(obs)
-            with torch.inference_mode():
-                action = policy.select_action(obs.to(policy.device))
-            obs, _, terminated, truncated, _ = gym.step(action.squeeze(0))
-            if terminated or truncated:
-                break
-        gym.close()
-    return frames
-
-
 def predict_frames(policy: Pi05, frames: list) -> None:
     """One action chunk per frame, same noise each pass."""
     with torch.inference_mode():
@@ -208,14 +186,15 @@ def quantize(policy: Pi05, atm: bool = True, aligned: bool = False, **duquant: o
         INCLUDE = ALIGNED_RE
     cfg = QCFG | duquant
     # atm in the key too: parallel atm on/off runs must not write the same pack files at once.
-    key = json.dumps(cfg | {"atm": atm} | ({"aligned": True} if aligned else {}), sort_keys=True).encode()
+    key = cfg | {"atm": atm, "calibration": calibration.tag()} | ({"aligned": True} if aligned else {})
+    key = json.dumps(key, sort_keys=True).encode()
     tag = f"w{cfg['weight_bits']}a{cfg['act_bits']}_{hashlib.md5(key).hexdigest()[:8]}"
     qcfg = DuQuantConfig(**cfg, pack_dir=f"duquant_packed_pi05_libero_{tag}")
     if not atm:
         wrap_layers(policy.model, qcfg)  # activation scales come from the first calib_batches eval forwards
         return
     expert = policy.model.paligemma_with_expert.gemma_expert.model
-    frames = calib_frames(policy)
+    frames = calibration.frames()
     print(f"[calib] FP stats pass on {len(frames)} frames", flush=True)
     fp = collect_stats(expert, lambda: predict_frames(policy, frames))
     # Also sets DuQuant activation scales from the first calibration frame.

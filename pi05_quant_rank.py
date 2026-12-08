@@ -50,6 +50,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
+import calibration
 from judge import Judge
 
 DEFAULTS = {
@@ -69,6 +70,8 @@ DEFAULTS = {
     # libero_max only: a LIBERO-MAX checkout with .deps/ prepared per its docs/RUNTIME_INTEGRATION.md
     "libero_max_root": "../LIBERO-MAX",
     "manifest": "benchmark/lite/libero_max_lite.json",  # relative to libero_max_root; max8000/libero_max_8000.json
+    # Calibration frames: FP Base rollouts of this manifest's cases whose (suite, task, init state) is not in `manifest`
+    "calib_manifest": "benchmark/max8000/libero_max_8000.json",
     "query_interval": 5,  # actions executed per query, LIBERO-MAX's pi0.5 (openpi) setting
     # "max_cases": 2,  # per source, for smoke tests
 }
@@ -78,6 +81,12 @@ SOURCES = {"plus": ("LIBERO-plus", "libero-plus-config"), "pro": ("LIBERO-PRO", 
 ARMS = ("control", "intervention")  # Base, Dynamic
 MAX_STEPS = {"libero_spatial": 220, "libero_object": 280, "libero_goal": 300, "libero_10": 520}  # LIBERO-MAX's
 N_TASKS = {"libero_spatial": 10, "libero_object": 10, "libero_goal": 10, "libero_10": 10, "libero_90": 90}
+CALIB = "_calib"  # job name prefix of the LIBERO-MAX calibration rollouts
+
+
+def case_source(case: dict) -> str:
+    """LIBERO-MAX case -> SOURCES key."""
+    return "pro" if case.get("substrate_variant", {}).get("benchmark") == "LIBERO-PRO" else "plus"
 
 
 def feed_noise(policy, bench, seed: int, log: dict) -> None:
@@ -187,8 +196,11 @@ def libero_runner(policy, cfg: dict, out: Path, job: str):
     return run
 
 
-def libero_max_runner(policy, cfg: dict, case_root: Path):
-    """``run(case_id)``: paired Base/Dynamic rollouts of one LIBERO-MAX case, traces under ``case_root/<case_id>/``."""
+def libero_max_runner(policy, cfg: dict, case_root: Path, calib_dir: Path | None = None):
+    """``run(case_id)``: paired Base/Dynamic rollouts of one LIBERO-MAX case, traces under ``case_root/<case_id>/``.
+
+    With ``calib_dir``: one Base rollout instead, saving a random query's observation to ``calib_dir/<case_id>.pt``.
+    """
     import collections
     import random
     import traceback
@@ -217,7 +229,8 @@ def libero_max_runner(policy, cfg: dict, case_root: Path):
     if not 0 < q <= c.chunk_size:
         msg = f"query_interval must be in [1, {c.chunk_size}], got {q}"
         raise ValueError(msg)
-    cases = {x["case_id"]: x for x in load_manifest(Path(cfg["libero_max_root"]) / cfg["manifest"])["cases"]}
+    root = Path(cfg["libero_max_root"])
+    cases = {x["case_id"]: x for m in (cfg["calib_manifest"], cfg["manifest"]) for x in load_manifest(root / m)["cases"]}
 
     noise = {}
     predict = policy.model.predict_action_chunk  # after quantize(), like feed_noise
@@ -229,9 +242,12 @@ def libero_max_runner(policy, cfg: dict, case_root: Path):
         CAMERA_NAME_MAPPING=LiberoGym.CAMERA_NAME_MAPPING,
     )
 
-    def query(raw_obs: dict, instruction: str, seed: int) -> np.ndarray:
+    def to_obs(raw_obs: dict, instruction: str):
         fmt.task_description = instruction
-        obs = LiberoGym.to_observation(fmt, LiberoGym._format_raw_obs(fmt, raw_obs))
+        return LiberoGym.to_observation(fmt, LiberoGym._format_raw_obs(fmt, raw_obs))
+
+    def query(raw_obs: dict, instruction: str, seed: int) -> np.ndarray:
+        obs = to_obs(raw_obs, instruction)
         gen = torch.Generator().manual_seed(seed)
         noise["x"] = torch.randn((1, c.chunk_size, c.max_action_dim), generator=gen).to(policy.device)
         return policy.predict_action_chunk(obs)[0, :q].float().cpu().numpy()
@@ -241,7 +257,10 @@ def libero_max_runner(policy, cfg: dict, case_root: Path):
         np.random.seed(value)
         torch.manual_seed(value)
 
-    def rollout(case: dict, task, init_state, arm: str, trace: Path, control: dict | None) -> dict:
+    def rollout(
+        case: dict, task, init_state, arm: str, trace: Path, control: dict | None, pick: random.Random | None = None
+    ) -> dict:
+        """Trace row of one arm; with ``pick``: the observation of a ``pick``-chosen query instead."""
         seed, max_steps = int(case["policy_seed"]), MAX_STEPS[case["task_suite_name"]]
         bddl = Path(get_libero_path("bddl_files")) / task.problem_folder / task.bddl_file
         env, description = create_libero_env_with_retry(
@@ -267,7 +286,7 @@ def libero_max_runner(policy, cfg: dict, case_root: Path):
             task_suite_name=case["task_suite_name"], policy_seed=seed, query_interval=q, max_policy_steps=max_steps
         )
         replay = {x["policy_step"]: x["actions"] for x in (control or {}).get("policy_queries", [])}
-        success, frames, video = False, [], cfg["save_video"]
+        success, frames, video, seen = False, [], "none" if pick else cfg["save_video"], []
         try:
             w.reset()
             obs = w.set_init_state(init_state)
@@ -277,6 +296,8 @@ def libero_max_runner(policy, cfg: dict, case_root: Path):
             for _ in range(max_steps):
                 if not plan:
                     step, instruction = w.total_env_steps - w.warmup_steps, w.runtime.current_instruction
+                    if pick:
+                        seen.append((obs, instruction))
                     if replay and not w.runtime.applied:  # Dynamic replays Base exactly until the event
                         actions, src = np.asarray(replay[step], dtype=np.float32), "control_replay"
                     else:
@@ -289,6 +310,8 @@ def libero_max_runner(policy, cfg: dict, case_root: Path):
                 if done:
                     success = True
                     break
+            if pick:
+                return to_obs(*pick.choice(seen))
             outcome = w.record_outcome(success)
             if frames and video in {"all", "successes" if success else "failures"}:
                 iio.imwrite(trace.with_name("video.mp4"), frames, fps=20, codec="h264")  # LIBERO runs at 20 Hz
@@ -301,6 +324,13 @@ def libero_max_runner(policy, cfg: dict, case_root: Path):
     def run(cid: str) -> dict:
         case = cases[cid]
         case_dir = case_root / cid
+        if calib_dir is not None:  # errors stop the worker: every picked case needs its frame
+            task, init_states = load_case_task(case, benchmark, suite_cache)
+            case_dir.mkdir(parents=True, exist_ok=True)
+            pick = random.Random(f"{calibration.SEED}-{cid}")
+            obs = rollout(case, task, init_states[case["init_state_index"]], "control", case_dir / "trace.jsonl", None, pick)
+            torch.save({"images": obs.images, "state": obs.state, "task": obs.task}, calib_dir / f"{cid}.pt")
+            return {}
         traces = {arm: case_dir / arm / "trace.jsonl" for arm in ARMS}
         try:
             if (case_dir / "DONE").exists():
@@ -376,7 +406,11 @@ def serve(run: dict, cfg: dict, out: Path, job: str, source: str | None) -> None
     with path.open("a") as f:
         f.writelines(json.dumps(x) + "\n" for x in log)
 
-    run_case = libero_runner(policy, cfg, out, job) if source is None else libero_max_runner(policy, cfg, out / job / "cases")
+    if source is None:
+        run_case = libero_runner(policy, cfg, out, job)
+    else:
+        calib_dir = Path(os.environ["PAI_CALIB_DIR"]) if job.startswith(CALIB) else None
+        run_case = libero_max_runner(policy, cfg, out / job / "cases", calib_dir)
     for line in sys.stdin:
         for case in json.loads(line):
             rec = {"case": case} | run_case(case)
@@ -392,16 +426,13 @@ def case_order(cfg: dict, out: Path, is_max: bool) -> list[list]:
         manifest = json.loads((Path(cfg["libero_max_root"]) / cfg["manifest"]).read_text())
         cases = []
         for source in SOURCES:
-            group = [
-                x["case_id"]
-                for x in manifest["cases"]
-                if (x.get("substrate_variant", {}).get("benchmark") == "LIBERO-PRO") == (source == "pro")
-            ]
+            group = [x["case_id"] for x in manifest["cases"] if case_source(x) == source]
             cases += [[c, source] for c in group[: cfg.get("max_cases")]]
     else:
         cases = [[f"{t}/{e}", None] for t in range(N_TASKS[cfg["task_suite"]]) for e in range(cfg["num_episodes"])]
     # Everything that changes what a case means; budget, runs, gpus, alpha may change between invocations.
     sweep = {k: cfg[k] for k in ("checkpoint", "task_suite", "seed", "benchmark", "manifest", "query_interval")}
+    sweep["calibration"] = calibration.tag()  # quantized models change with it
     path = out / "order.json"
     old = json.loads(path.read_text()) if path.exists() else {"sweep": sweep, "cases": []}
     if old["sweep"] != sweep:
@@ -412,6 +443,39 @@ def case_order(cfg: dict, out: Path, is_max: bool) -> list[list]:
     random.Random(cfg["seed"]).shuffle(new)
     path.write_text(json.dumps({"sweep": sweep, "cases": old["cases"] + new}))
     return [c for c in old["cases"] if tuple(c) in want] + new
+
+
+def max_calibration(cfg: dict, out: Path, env_of: Callable[[Job], dict]) -> None:
+    """Point ``calibration.frames()`` (``PAI_CALIB_DIR``, inherited by the workers) at frames from held-out LIBERO-MAX
+    cases; roll out the missing ones with the FP model, spread over the GPUs."""
+    root = Path(cfg["libero_max_root"])
+    seen = {
+        (x["task_suite_name"], x["task_index"], x["init_state_index"])
+        for x in json.loads((root / cfg["manifest"]).read_text())["cases"]
+    }
+    pool = [
+        x
+        for x in json.loads((root / cfg["calib_manifest"]).read_text())["cases"]
+        if (x["task_suite_name"], x["task_index"], x["init_state_index"]) not in seen
+    ]
+    picked = [[x["case_id"], case_source(x)] for x in calibration.balanced(pool, lambda x: x["task_suite_name"])]
+    key = json.dumps([cfg["checkpoint"], cfg["query_interval"], picked]).encode()
+    calib_dir = Path(f"calib_libero_max_{hashlib.md5(key).hexdigest()[:8]}").resolve()  # noqa: S324
+    os.environ["PAI_CALIB_DIR"] = str(calib_dir)
+    calib_dir.mkdir(exist_ok=True)
+    (calib_dir / "cases.json").write_text(json.dumps([c for c, _ in picked]))
+    missing = [[c, s] for c, s in picked if not (calib_dir / f"{c}.pt").exists()]
+    if not missing:
+        return
+    print(f"[calib] {len(missing)} FP LIBERO-MAX rollouts into {calib_dir}", flush=True)
+    shards = len(cfg["gpus"])
+    task_list = {}
+    for i, (c, s) in enumerate(missing):
+        task_list.setdefault(Job(f"{CALIB}{i % shards}", s), []).append(c)
+    with GpuPool(cfg["gpus"], out, env_of) as pool:
+        if failed := pool.run(task_list, active_jobs=len(task_list)):
+            msg = f"calibration rollouts failed, see {[f'{out / j.name}.log' for j in failed]}; rerun to resume"
+            raise RuntimeError(msg)
 
 
 @dataclass(frozen=True)
@@ -570,17 +634,21 @@ def main() -> None:
     jobs = {n: [Job(n, s) for s in SOURCES] if is_max else [Job(n)] for n in runs}
 
     if len(sys.argv) > 2:  # worker process, started by Worker as: pi05_quant_rank.py <toml> <job name>
-        job = next(j for js in jobs.values() for j in js if j.name == sys.argv[2])
-        serve(runs[job.run], cfg, out, job.name, job.source)
+        name = sys.argv[2]
+        job = next((j for js in jobs.values() for j in js if j.name == name), None) or Job(*name.split("."))  # CALIB
+        serve(runs.get(job.run, {"name": job.run}), cfg, out, job.name, job.source)
         return
 
     out.mkdir(parents=True, exist_ok=True)
+    env_of = lambda j: job_env(cfg, j.source) if j.source else {}  # noqa: E731
+    if is_max:
+        max_calibration(cfg, out, env_of)
     order = case_order(cfg, out, is_max)
     keys, source_of = [c for c, _ in order], dict(order)
     judge = Judge(runs, keys, cfg["alpha"], cfg["round_size"])
     sweep = SweepLog(out, jobs, source_of)
 
-    with GpuPool(cfg["gpus"], out, lambda j: job_env(cfg, j.source) if j.source else {}) as pool:
+    with GpuPool(cfg["gpus"], out, env_of) as pool:
         while cases := judge.next_round():
             active_jobs = [j for r in judge.active for j in jobs[r]]
             task_list = {}
