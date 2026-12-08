@@ -4,7 +4,7 @@
 benchmark = "libero_max"
 libero_max_root = "../LIBERO-MAX"
 manifest = "benchmark/lite/libero_max_lite.json"   # Base/Dynamic pairs, ranked on Dynamic
-sources = ["plus"]                # 560 of Lite's 800 pairs; one worker per run. Changing it needs a new out_dir
+sources = ["plus"]                # 560 of Lite's 800 pairs; one worker per run. Add "pro" later to play the rest
 query_interval = 5
 seed = 42
 alpha = 0.1

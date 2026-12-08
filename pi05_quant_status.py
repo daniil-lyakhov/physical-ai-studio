@@ -17,8 +17,6 @@ from pathlib import Path
 out = Path(sys.argv[1] if len(sys.argv) > 1 else "pi05_quant_rank")
 runs: dict[str, dict[str, dict]] = {}  # run -> case -> record; LIBERO-MAX <run>.plus/.pro merged
 for f in sorted(out.glob("*.jsonl")):
-    if f.name.startswith("_calib"):
-        continue
     recs = runs.setdefault(f.name.split(".")[0], {})
     for line in f.read_text().splitlines():
         try:
