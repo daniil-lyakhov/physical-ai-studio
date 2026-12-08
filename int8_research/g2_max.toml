@@ -1,0 +1,53 @@
+# G2 on LIBERO-MAX Lite: INT4 weight-only, aligned scope. Same runs as g2_w4a16.toml.
+# Setup: ../LIBERO-MAX with .deps/ prepared (its docs/RUNTIME_INTEGRATION.md, section 1).
+# Run from the repo root: env/bin/python pi05_quant_rank.py int8_research/g2_max.toml
+benchmark = "libero_max"
+libero_max_root = "../LIBERO-MAX"
+manifest = "benchmark/lite/libero_max_lite.json"   # Base/Dynamic pairs, ranked on Dynamic
+sources = ["plus"]                # 560 of Lite's 800 pairs; one worker per run. Changing it needs a new out_dir
+query_interval = 5
+seed = 42
+alpha = 0.1
+out_dir = "int8_research/runs_max_g2"
+gpus = [0, 1, 2, 3, 4, 5, 6, 7]   # 6 jobs: every worker stays resident, quantizes once
+max_cases = 2                     # smoke test, per source; delete and rerun for the real sweep
+
+[[run]]
+name = "fp"
+
+[[run]]
+name = "g2_nncf_int4_sym"        # RTN, per-channel
+method = "nncf_wc"
+mode = "int4_sym"
+group_size = -1
+all_layers = true                # else the last aligned layer falls back to int8
+aligned = true
+
+[[run]]
+name = "g2_nncf_int4_sym_g128_awq_se"   # finer granularity (group 128): not strictly comparable, NNCF's best torch recipe
+method = "nncf_wc"
+mode = "int4_sym"
+group_size = 128
+awq = true
+scale_estimation = true
+all_layers = true
+aligned = true
+
+[[run]]
+name = "g2_qvla_w4"              # avg 4 bits: some channels at 8/16, some pruned
+method = "qvla"
+target_avg_bits = 4.0
+aligned = true
+
+[[run]]
+name = "g2_quantvla_w4"
+method = "quantvla"
+weight_bits = 4
+act_bits = 0
+aligned = true
+
+[[run]]
+name = "g2_omega_w4"
+method = "omega_qvla"
+w_bits = 4
+a_bits = 16

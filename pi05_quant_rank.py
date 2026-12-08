@@ -72,6 +72,7 @@ DEFAULTS = {
     "manifest": "benchmark/lite/libero_max_lite.json",  # relative to libero_max_root; max8000/libero_max_8000.json
     # Calibration frames: FP Base rollouts of this manifest's cases whose (suite, task, init state) is not in `manifest`
     "calib_manifest": "benchmark/max8000/libero_max_8000.json",
+    "sources": ["plus", "pro"],  # libero_max: source groups to play (and calibrate on); one worker per run and source
     "query_interval": 5,  # actions executed per query, LIBERO-MAX's pi0.5 (openpi) setting
     # "max_cases": 2,  # per source, for smoke tests
 }
@@ -425,7 +426,7 @@ def case_order(cfg: dict, out: Path, is_max: bool) -> list[list]:
     if is_max:
         manifest = json.loads((Path(cfg["libero_max_root"]) / cfg["manifest"]).read_text())
         cases = []
-        for source in SOURCES:
+        for source in cfg["sources"]:
             group = [x["case_id"] for x in manifest["cases"] if case_source(x) == source]
             cases += [[c, source] for c in group[: cfg.get("max_cases")]]
     else:
@@ -456,7 +457,7 @@ def max_calibration(cfg: dict, out: Path, env_of: Callable[[Job], dict]) -> None
     pool = [
         x
         for x in json.loads((root / cfg["calib_manifest"]).read_text())["cases"]
-        if (x["task_suite_name"], x["task_index"], x["init_state_index"]) not in seen
+        if (x["task_suite_name"], x["task_index"], x["init_state_index"]) not in seen and case_source(x) in cfg["sources"]
     ]
     picked = [[x["case_id"], case_source(x)] for x in calibration.balanced(pool, lambda x: x["task_suite_name"])]
     key = json.dumps([cfg["checkpoint"], cfg["query_interval"], picked]).encode()
@@ -631,7 +632,7 @@ def main() -> None:
     out = Path(cfg["out_dir"])
     runs = {r["name"]: r for r in cfg["run"]}
     is_max = cfg["benchmark"] == "libero_max"
-    jobs = {n: [Job(n, s) for s in SOURCES] if is_max else [Job(n)] for n in runs}
+    jobs = {n: [Job(n, s) for s in cfg["sources"]] if is_max else [Job(n)] for n in runs}
 
     if len(sys.argv) > 2:  # worker process, started by Worker as: pi05_quant_rank.py <toml> <job name>
         name = sys.argv[2]
