@@ -19,7 +19,7 @@ Needs ActQuant's ggml built as a shared lib (CPU-only is enough)::
         -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_SERVER=OFF -DLLAMA_CURL=OFF \\
         && cmake --build build_ggml --target ggml-base -j
 
-    ACTQUANT_DIR=/path/to/ActQuant python pi05_actquant_libero.py --checkpoint <hf id or dir> --calib-repo <dataset>
+    VLA_Q_ROOT=/path/to/experimental_vla_q python pi05_actquant_libero.py --checkpoint <hf id or dir> --calib-repo <dataset>
 
 Calibration reads the dataset's parquet files directly, so it needs image (not video) features.
 """
@@ -30,7 +30,6 @@ import argparse
 import ctypes
 import io
 import logging
-import os
 import re
 import sys
 from collections import Counter, defaultdict
@@ -43,7 +42,9 @@ from huggingface_hub import HfApi, hf_hub_download
 from lerobot.datasets.lerobot_dataset import LeRobotDatasetMetadata
 from PIL import Image
 
-ACTQUANT = os.environ["ACTQUANT_DIR"]  # ActQuant checkout with build_ggml/ built
+from pi05_quant_scope import VLA_Q_ROOT
+
+ACTQUANT = f"{VLA_Q_ROOT}/ActQuant"  # ActQuant checkout with build_ggml/ built
 sys.path[:0] = [f"{ACTQUANT}/gguf-py", f"{ACTQUANT}/tools/hsic"]
 
 from allocate_pi05 import QUANT_BY_NAME, QUANT_TYPES_ALL, deduplicate_quant_menu, greedy_l2_allocate  # noqa: E402

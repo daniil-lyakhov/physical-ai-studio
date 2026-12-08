@@ -31,7 +31,9 @@ from huggingface_hub import hf_hub_download
 from lerobot.datasets.lerobot_dataset import LeRobotDatasetMetadata
 from PIL import Image
 
-sys.path.insert(0, "/home/dlyakhov/Projects/experimental_vla_q/Omega-QVLA")
+from pi05_quant_scope import VLA_Q_ROOT
+
+sys.path.insert(0, f"{VLA_Q_ROOT}/Omega-QVLA")
 
 from gr00t.quantization import DuQuantConfig, GptqConfig, select_targets, wrap_duquant, wrap_gptq  # noqa: E402
 from gr00t.quantization.dit_step_context import get_current_dit_step, set_dit_quant_step  # noqa: E402

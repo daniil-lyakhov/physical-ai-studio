@@ -10,13 +10,10 @@ Quick run: ``pytest test_pi05_quantvla_libero.py -m "not long"``
 from __future__ import annotations
 
 import copy
-import sys
 
 import pytest
 import torch
 from transformers import CONFIG_MAPPING
-
-sys.path.insert(0, "/home/dlyakhov/Projects/experimental_vla_q/QuantVLA")
 
 import pi05_quantvla_libero as m  # noqa: E402
 from gr00t.quantization import DuQuantLinear  # noqa: E402

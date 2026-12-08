@@ -37,14 +37,15 @@ from nncf.tensor import Tensor
 from nncf.torch.function_hook import register_pre_function_hook, wrap_model
 from nncf.torch.function_hook.statistics.aggregator import StatisticCollectorModule
 
-sys.path.insert(0, "/home/dlyakhov/Projects/experimental_vla_q/QuantVLA")
+from pi05_quant_scope import ALIGNED_RE, VLA_Q_ROOT
+
+sys.path.insert(0, f"{VLA_Q_ROOT}/QuantVLA")
 
 from gr00t.quantization import DuQuantConfig, DuQuantLinear, select_targets, wrap_duquant  # noqa: E402
 
 from physicalai.benchmark.gyms import LiberoBenchmark  # noqa: E402
 from physicalai.gyms import create_libero_gyms  # noqa: E402
 from physicalai.policies.pi05 import Pi05  # noqa: E402
-from pi05_quant_scope import ALIGNED_RE  # noqa: E402
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 

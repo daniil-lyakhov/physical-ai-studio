@@ -40,7 +40,9 @@ from lerobot.datasets.lerobot_dataset import LeRobotDatasetMetadata
 from PIL import Image
 from torch.nn import functional as F
 
-sys.path.insert(0, "/home/dlyakhov/Projects/experimental_vla_q/QVLA/openvla-oft")
+from pi05_quant_scope import ALIGNED_RE, VLA_Q_ROOT
+
+sys.path.insert(0, f"{VLA_Q_ROOT}/QVLA/openvla-oft")
 
 import qvla.quantization  # noqa: E402
 from qvla.action_scores import variance_jacobian_score  # noqa: E402
@@ -50,7 +52,6 @@ from qvla.quantization import SUPPORTED_BITS, apply_gates, quantize_rows  # noqa
 from physicalai.benchmark.gyms import LiberoBenchmark  # noqa: E402
 from physicalai.data import Observation  # noqa: E402
 from physicalai.policies.pi05 import Pi05  # noqa: E402
-from pi05_quant_scope import ALIGNED_RE  # noqa: E402
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 
