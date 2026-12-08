@@ -1,6 +1,6 @@
 # Sweep for pi05_quant_rank.py. Top-level keys are shared by all runs (rank needs paired episodes).
 task_suite = "libero_10"
-num_episodes = 10        # per task
+num_episodes = 50        # per task: 500 cases on libero_10; raise and rerun to continue
 seed = 42
 alpha = 0.1              # family-wise error rate of the ranking
 out_dir = "pi05_quant_rank"

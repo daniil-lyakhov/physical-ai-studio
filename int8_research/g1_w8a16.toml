@@ -1,8 +1,8 @@
 # G1: INT8 weight-only, per-output-channel, aligned scope (LLM + expert q/k/v/o/gate/up/down, pi05_quant_scope.py).
 # Run from the repo root: env/bin/python pi05_quant_rank.py int8_research/g1_w8a16.toml
-# All groups share out_dir: noise.pt and case order are computed once; cases already in a run's .jsonl are reused (fp is shared).
+# All groups share out_dir: the case order is computed once; cases already in a run's .jsonl are reused (fp is shared).
 task_suite = "libero_10"
-num_episodes = 10
+num_episodes = 50       # per task: 500 cases on libero_10; raise and rerun to continue
 seed = 42
 alpha = 0.1
 out_dir = "int8_research/runs"

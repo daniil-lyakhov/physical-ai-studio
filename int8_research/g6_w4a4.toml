@@ -1,7 +1,7 @@
 # G6: INT4 weights + INT4 activations, aligned scope, rotation block 64.
 # Run from the repo root: env/bin/python pi05_quant_rank.py int8_research/g6_w4a4.toml
 task_suite = "libero_10"
-num_episodes = 10
+num_episodes = 50       # per task: 500 cases on libero_10; raise and rerun to continue
 seed = 42
 alpha = 0.1
 out_dir = "int8_research/runs"
