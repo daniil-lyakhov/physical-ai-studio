@@ -206,9 +206,6 @@ def libero_max_runner(policy, cfg: dict, case_root: Path):
     import numpy as np
     import torch
 
-    if not hasattr(np, "float_"):
-        np.float_ = np.float64  # LIBERO-Plus still uses the NumPy 1.x alias
-
     from libero.libero import benchmark, get_libero_path
     from libero.libero.envs import OffScreenRenderEnv
     from libero_max.cosmos_integration import CosmosInterventionEnv
@@ -350,6 +347,13 @@ def serve(run: dict, cfg: dict, out: Path, job: str, source: str | None) -> None
     os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")  # before the first cuBLAS call
     import numpy as np
     import torch
+
+    if source is not None:
+        # Before the method modules: physicalai.gyms.libero imports LIBERO under `except ImportError`, which hides a
+        # failure and leaves libero.libero half-imported ("cannot import name 'envs'" later).
+        if not hasattr(np, "float_"):
+            np.float_ = np.float64  # LIBERO-Plus still uses the NumPy 1.x alias
+        import libero.libero.envs  # noqa: F401
 
     from physicalai.policies.pi05 import Pi05
 

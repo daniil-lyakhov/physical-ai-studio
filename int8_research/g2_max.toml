@@ -1,6 +1,6 @@
 # G2 on LIBERO-MAX Lite: INT4 weight-only, aligned scope. Same runs as g2_w4a16.toml.
 # Setup: ../LIBERO-MAX with .deps/ prepared (its docs/RUNTIME_INTEGRATION.md, section 1).
-# Run from the repo root: env/bin/python pi05_quant_rank.py int8_research_max/g2_max.toml
+# Run from the repo root: env/bin/python pi05_quant_rank.py int8_research/g2_max.toml
 benchmark = "libero_max"
 libero_max_root = "../LIBERO-MAX"
 manifest = "benchmark/lite/libero_max_lite.json"   # Base/Dynamic pairs, ranked on Dynamic
