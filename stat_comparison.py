@@ -56,6 +56,7 @@ def rank(
     """Pairs (i, j) meaning "policy i beats policy j", with FWER <= alpha at any stopping time.
 
     outcomes: {name: 0/1 array} or a (K, N) array; all arrays aligned by initial state.
+              Lengths may differ (e.g. a policy dropped early): each pair uses its common prefix.
     Pairs not returned are undecided (statistical ties).
     """
     if isinstance(outcomes, Mapping):
@@ -64,8 +65,12 @@ def rank(
         rows = list(outcomes)
         names = list(range(len(rows)))
 
+    def p_pair(i: int, j: int) -> float:
+        n = min(len(rows[i]), len(rows[j]))
+        return pvalue(rows[i][:n], rows[j][:n], prior)
+
     hyps = list(permutations(range(len(rows)), 2))
-    p = [pvalue(rows[i], rows[j], prior) for i, j in hyps]
+    p = [p_pair(i, j) for i, j in hyps]
     claims = set()
     for k, idx in enumerate(np.argsort(p, kind="stable")):  # Holm
         if p[idx] > alpha / (len(hyps) - k):

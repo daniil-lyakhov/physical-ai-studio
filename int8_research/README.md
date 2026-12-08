@@ -5,7 +5,7 @@ Each TOML compares methods only against others with the same precision budget. C
 Common to all groups:
 - **Scope** (`aligned = true`, [pi05_quant_scope.py](../pi05_quant_scope.py)): q/k/v/o and gate/up/down of the PaliGemma LLM and the action expert (252 layers). Omega uses this scope natively.
 - **Benchmark:** libero_10, 10 episodes per task, seed 42, alpha 0.1, with the shared diffusion noise bank. All runs are paired.
-- **Output:** a shared `out_dir`, so `fp` and `noise.pt` are computed once and finished runs are skipped.
+- **Output:** a shared `out_dir`, so `noise.pt` and the case order are computed once, and cases already in a run's `.jsonl` are reused (`fp` runs only the cases it is missing).
 
 Run from the repo root: `env/bin/python pi05_quant_rank.py int8_research/<file>.toml`
 

@@ -2,39 +2,52 @@
 # Copyright (C) 2026 Intel Corporation
 # SPDX-License-Identifier: Apache-2.0
 
-"""Quantize Pi0.5 with several configs, benchmark each on LIBERO, rank them with stat_comparison.rank.
+"""Quantize Pi0.5 with several configs, benchmark them on LIBERO in rounds, stop once stat_comparison.rank decides.
 
 Each ``[[run]]`` in the TOML names a method (module ``pi05_<method>_libero``, its ``quantize(policy, **params)``
-gets the remaining keys; no method = FP baseline). Every run executes in its own subprocess pinned to one GPU from
-``gpus`` (up to ``len(gpus)`` runs in parallel): fresh GPU memory, and QuantVLA / Omega-QVLA can share a sweep
-despite both shipping a ``gr00t`` package. Results land in ``out_dir/<name>.json`` (log: ``<name>.log``) and are
-reused on rerun, so a crashed sweep resumes.
+gets the remaining keys; no method = FP baseline). ``export_ir = true`` also exports the quantized policy to
+OpenVINO IR (``out_dir/<job>/openvino/``, best effort, once) before evaluating.
+
+Every job is a worker subprocess pinned to one GPU from ``gpus``: fresh GPU memory, and QuantVLA / Omega-QVLA can
+share a sweep despite both shipping a ``gr00t`` package. A worker loads and quantizes once, then evaluates the case
+batches the coordinator sends over stdin, appending one line per case to ``out_dir/<job>.jsonl`` (log:
+``<job>.log``). Cases (LIBERO scene ``task/episode``, up to ``num_episodes`` per task) run in one fixed shuffled
+order (``out_dir/order.json``). After every ``round_size`` cases the coordinator ranks all runs (anytime-valid, so
+looking after every round is fine) and retires runs whose pairs are all decided; it stops when every pair is
+decided or the cases are used up. With more active jobs than GPUs, workers run in waves and requantize per round.
+Rerunning resumes from the .jsonl files.
+
+The first line a worker writes to its .jsonl is a fingerprint: a hash of the action chunk for a fixed synthetic
+observation and noise. Quantization is seeded identically in every process, so a resumed worker should reproduce
+it; the final table flags runs where it changed (GPU nondeterminism or a nondeterministic method).
 
 Runs are paired as tightly as possible: same LIBERO seed/init state per episode, and the flow-matching start noise
 of chunk k in episode (task, ep) is read from ``out_dir/noise.pt`` (drawn once, shared by all runs) instead of the
-global RNG. Kernels run in deterministic mode. ``<name>.chunks.json`` holds a hash of every predicted chunk, so
-identical runs should match bitwise and two methods show the first chunk where they diverge.
+global RNG. Kernels run in deterministic mode. Every case line holds a hash per predicted chunk, so identical runs
+should match bitwise and two methods show the first chunk where they diverge.
 
 ``benchmark = "libero_max"`` runs LIBERO-MAX (https://liberomax.github.io) instead: every manifest case is a
 Base (control) / Dynamic (intervention) rollout pair, as in LIBERO-MAX's ``scripts/run_*_persistent_shard.py``.
 LIBERO-Plus and LIBERO-PRO cases need different ``libero`` sources, so each run becomes two jobs
 ``<name>.plus`` / ``<name>.pro``. Case traces land in ``out_dir/<name>.<source>/cases/<case_id>/`` (score them with
 LIBERO-MAX's ``aggregate_cosmos_benchmark.py``), noise of the query at policy step t is seeded with
-``policy_seed + t`` (same in both arms and all runs), and runs are ranked on the Dynamic outcomes of shared cases.
-See pi05_quant_rank.toml::
+``policy_seed + t`` (same in both arms and all runs), and runs are ranked on the Dynamic outcomes. Cases that
+error in any run are left out of the ranking for all runs. See pi05_quant_rank.toml::
 
     env/bin/python pi05_quant_rank.py pi05_quant_rank.toml             # sweep + rank
-    env/bin/python pi05_quant_rank.py pi05_quant_rank.toml <run_name>  # one run in this process (what workers do)
+    env/bin/python pi05_quant_rank.py pi05_quant_rank.toml <job_name>  # one worker, cases from stdin
 """
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import importlib
 import json
 import math
 import os
 import queue
+import random
 import subprocess
 import sys
 import tomllib
@@ -42,17 +55,17 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from physicalai.benchmark.gyms.results import BenchmarkResults
 from stat_comparison import rank
 
 DEFAULTS = {
     "checkpoint": "lerobot/pi05_libero_finetuned_v044",
     "task_suite": "libero_10",
-    "num_episodes": 10,
+    "num_episodes": 10,  # budget: episodes per task
+    "round_size": 20,  # cases per round; ranking and retiring happen between rounds
     "seed": 42,
     "alpha": 0.1,
     "device": None,  # None: cuda -> xpu -> cpu; keep it unindexed, runs are pinned via `gpus`
-    "gpus": [0],  # physical GPU ids, one run per GPU at a time
+    "gpus": [0],  # physical GPU ids, one worker per GPU
     "out_dir": "pi05_quant_rank",
     # which rollouts get a video: all | successes | failures | none. libero: out_dir/<name>/,
     # libero_max: out_dir/<name>.<source>/cases/<case_id>/<arm>/video.mp4 (agentview | wrist)
@@ -69,6 +82,7 @@ DEFAULTS = {
 SOURCES = {"plus": ("LIBERO-plus", "libero-plus-config"), "pro": ("LIBERO-PRO", "libero-pro-config")}
 ARMS = ("control", "intervention")  # Base, Dynamic
 MAX_STEPS = {"libero_spatial": 220, "libero_object": 280, "libero_goal": 300, "libero_10": 520}  # LIBERO-MAX's
+N_TASKS = {"libero_spatial": 10, "libero_object": 10, "libero_goal": 10, "libero_10": 10, "libero_90": 90}
 
 
 def feed_noise(policy, bench, seed: int, path: Path, log: dict) -> None:
@@ -123,8 +137,71 @@ def job_env(cfg: dict, source: str) -> dict:
     }
 
 
-def run_libero_max(policy, cfg: dict, path: Path, source: str) -> None:
-    """Paired Base/Dynamic rollouts of one LIBERO-MAX source group; ``path`` gets {case_id: [base, dynamic]}."""
+def fingerprint(policy) -> str:
+    """Hash of the action chunk for a fixed synthetic observation and noise: same quantized model, same hash."""
+    import torch
+
+    from physicalai.data import Observation
+    from physicalai.data.constants import NOISE
+
+    c, gen = policy.config, torch.Generator().manual_seed(0)
+    obs = Observation(
+        images={cam: torch.rand((1, 3, 256, 256), generator=gen) for cam in ("image", "image2")},
+        state=torch.rand((1, 8), generator=gen),
+        task=["put both the alphabet soup and the tomato sauce in the basket"],
+    )
+    noise = torch.randn((1, c.chunk_size, c.max_action_dim), generator=gen).to(policy.device)
+    patched = "predict_action_chunk" in vars(policy.model)  # e.g. NNCF's hook wrapper
+    predict = policy.model.predict_action_chunk
+    policy.model.predict_action_chunk = lambda batch: predict({**batch, NOISE: noise})
+    try:
+        with torch.inference_mode():
+            actions = policy.predict_action_chunk(obs.to(policy.device))
+    finally:
+        if patched:
+            policy.model.predict_action_chunk = predict
+        else:
+            del policy.model.predict_action_chunk
+    return hashlib.sha1(actions.float().cpu().numpy().tobytes()).hexdigest()[:12]
+
+
+def libero_runner(policy, cfg: dict, out: Path, job: str):
+    """``run(case)`` for LIBERO case ``"task/ep"``: the rollout ``LiberoBenchmark.evaluate`` does for that episode."""
+    from physicalai.benchmark.gyms import LiberoBenchmark, VideoRecorder
+    from physicalai.eval.rollout import rollout
+
+    bench = LiberoBenchmark(task_suite=cfg["task_suite"], num_episodes=cfg["num_episodes"], seed=cfg["seed"])
+    chunk_log = {}
+    feed_noise(policy, bench, cfg["seed"], out / "noise.pt", chunk_log)
+    mode = cfg["save_video"]
+
+    def run(case: str) -> dict:
+        task, ep = map(int, case.split("/"))
+        gym, video = bench.gyms[task], None
+        if mode != "none":
+            video = VideoRecorder(
+                output_dir=out / job / f"task_{task:02d}", fps=30, record_mode=mode, caption=gym.task_description
+            )
+            video.start_episode(f"episode_{ep:03d}")
+        r = rollout(
+            gym,
+            policy,
+            seed=cfg["seed"] + ep,
+            max_steps=bench.max_steps,
+            frame_key=bench.frame_key,
+            video_recorder=video,
+            rollout_idx=ep,
+        )
+        success = bool(r["success"][0])
+        if video is not None:
+            video.finish_episode(success=success)
+        return {"success": int(success), "steps": int(r["episode_length"]), "chunks": chunk_log.pop(case)}
+
+    return run
+
+
+def libero_max_runner(policy, cfg: dict, case_root: Path):
+    """``run(case_id)``: paired Base/Dynamic rollouts of one LIBERO-MAX case, traces under ``case_root/<case_id>/``."""
     import collections
     import random
     import traceback
@@ -153,12 +230,7 @@ def run_libero_max(policy, cfg: dict, path: Path, source: str) -> None:
     if not 0 < q <= c.chunk_size:
         msg = f"query_interval must be in [1, {c.chunk_size}], got {q}"
         raise ValueError(msg)
-    manifest = load_manifest(Path(cfg["libero_max_root"]) / cfg["manifest"])
-    is_pro = source == "pro"
-    cases = [
-        x for x in manifest["cases"] if (x.get("substrate_variant", {}).get("benchmark") == "LIBERO-PRO") == is_pro
-    ]
-    cases = cases[: cfg.get("max_cases")]
+    cases = {x["case_id"]: x for x in load_manifest(Path(cfg["libero_max_root"]) / cfg["manifest"])["cases"]}
 
     noise = {}
     predict = policy.model.predict_action_chunk  # after quantize(), like feed_noise
@@ -237,10 +309,11 @@ def run_libero_max(policy, cfg: dict, path: Path, source: str) -> None:
         finally:
             env.close()
 
-    outcomes, chunk_log, suite_cache = {}, {}, {}
-    for i, case in enumerate(cases, 1):
-        cid = case["case_id"]
-        case_dir = path.with_suffix("") / "cases" / cid
+    suite_cache = {}
+
+    def run(cid: str) -> dict:
+        case = cases[cid]
+        case_dir = case_root / cid
         traces = {arm: case_dir / arm / "trace.jsonl" for arm in ARMS}
         try:
             if (case_dir / "DONE").exists():
@@ -260,138 +333,250 @@ def run_libero_max(policy, cfg: dict, path: Path, source: str) -> None:
                     (case_dir / "paired_summary.json").write_text(json.dumps(summary, indent=2, sort_keys=True))
                 (case_dir / "status.json").write_text(json.dumps({"case_id": cid, **(terminal or {})}, indent=2))
                 (case_dir / "DONE").touch()
-        except Exception as exc:  # keep going like LIBERO-MAX's runners; ranking uses cases all runs completed
+        except Exception as exc:  # keep going like LIBERO-MAX's runners; the case is left out of the ranking
             case_dir.mkdir(parents=True, exist_ok=True)
             status = {"case_id": cid, "error": f"{type(exc).__name__}: {exc}", "traceback": traceback.format_exc()}
             (case_dir / "status.json").write_text(json.dumps(status, indent=2))
             (case_dir / "FAILED").touch()
-            print(f"[{i}/{len(cases)}] {cid} FAILED: {exc}", flush=True)
-            continue
-        outcomes[cid] = [bool(rows[arm]["success"]) for arm in ARMS]
-        chunk_log[cid] = {arm: [x["action_chunk_sha256"][:12] for x in rows[arm]["policy_queries"]] for arm in ARMS}
-        print(f"[{i}/{len(cases)}] {cid} base={outcomes[cid][0]} dynamic={outcomes[cid][1]}", flush=True)
+            return {"error": status["error"]}
+        return {
+            "success": int(rows["intervention"]["success"]),
+            "base": int(rows["control"]["success"]),
+            "chunks": {arm: [x["action_chunk_sha256"][:12] for x in rows[arm]["policy_queries"]] for arm in ARMS},
+        }
 
-    print(
-        f"\n{source}: {len(outcomes)}/{len(cases)} cases, base {sum(o[0] for o in outcomes.values())}, "
-        f"dynamic {sum(o[1] for o in outcomes.values())}",
-        flush=True,
-    )
-    path.with_suffix(".chunks.json").write_text(json.dumps(chunk_log))
-    path.write_text(json.dumps(outcomes))
+    return run
 
 
-def run_one(run: dict, cfg: dict, path: Path, source: str | None = None) -> None:
-    """Child process: load, quantize, benchmark, save results JSON."""
+def serve(run: dict, cfg: dict, out: Path, job: str, source: str | None) -> None:
+    """Worker: load and quantize once, then evaluate the case batches read from stdin (a JSON list per line)."""
+    reply = os.fdopen(os.dup(1), "w", buffering=1)
+    os.dup2(2, 1)  # every print (also the methods') goes to the log; the original stdout is the reply channel
     os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")  # before the first cuBLAS call
+    import numpy as np
     import torch
 
-    from physicalai.benchmark.gyms import LiberoBenchmark
     from physicalai.policies.pi05 import Pi05
 
-    params = {k: v for k, v in run.items() if k not in {"name", "method"}}
+    params = {k: v for k, v in run.items() if k not in {"name", "method", "export_ir"}}
     device = cfg["device"] or ("cuda" if torch.cuda.is_available() else "xpu" if torch.xpu.is_available() else "cpu")
-    torch.manual_seed(cfg["seed"])
     torch.use_deterministic_algorithms(True, warn_only=True)
     torch.backends.cudnn.benchmark = False
     torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = False
     gpu = os.environ.get("CUDA_VISIBLE_DEVICES")
-    print(
-        f"[{run['name']}] {cfg['checkpoint']} on {device} (GPU {gpu}), method={run.get('method')} {params}", flush=True
-    )
+    print(f"[{job}] {cfg['checkpoint']} on {device} (GPU {gpu}), method={run.get('method')} {params}", flush=True)
+    torch.manual_seed(cfg["seed"])
     policy = Pi05(pretrained_name_or_path=cfg["checkpoint"])
     policy.to(device)
     policy.eval()
+    # Same RNG state entering quantize() in every process, whatever loading consumed.
+    random.seed(cfg["seed"])
+    np.random.seed(cfg["seed"])
+    torch.manual_seed(cfg["seed"])
     if "method" in run:
         importlib.import_module(f"pi05_{run['method']}_libero").quantize(policy, **params)
-    if source is not None:
-        run_libero_max(policy, cfg, path, source)
-        return
-    bench = LiberoBenchmark(
-        task_suite=cfg["task_suite"],
-        num_episodes=cfg["num_episodes"],
-        seed=cfg["seed"],
-        video_dir=path.with_suffix(""),
-        record_mode=cfg["save_video"],
-    )
-    chunk_log = {}
-    feed_noise(policy, bench, cfg["seed"], path.parent / "noise.pt", chunk_log)
-    results = bench.evaluate(policy)
-    print("\n" + results.summary(), flush=True)
-    path.with_suffix(".chunks.json").write_text(json.dumps(chunk_log))
-    results.to_json(path)
+
+    path = out / f"{job}.jsonl"
+    log = [{"fingerprint": fingerprint(policy)}]
+    ir = out / job / "openvino"
+    if run.get("export_ir") and not (ir / "manifest.json").exists():
+        try:  # before the runners patch the model
+            policy.export(ir, backend="openvino")
+            log.append({"export": "ok"})
+        except Exception as exc:  # best effort: not every method converts yet
+            log.append({"export": f"{type(exc).__name__}: {exc}"})
+            print(f"[{job}] OpenVINO export failed: {exc}", flush=True)
+    with path.open("a") as f:
+        f.writelines(json.dumps(x) + "\n" for x in log)
+
+    run_case = libero_runner(policy, cfg, out, job) if source is None else libero_max_runner(policy, cfg, out / job / "cases")
+    for line in sys.stdin:
+        for case in json.loads(line):
+            rec = {"case": case} | run_case(case)
+            print(f"[{job}] {case}: {rec.get('success', rec.get('error'))}", flush=True)
+            with path.open("a") as f:
+                f.write(json.dumps(rec) + "\n")
+        reply.write("done\n")
 
 
-def launch(name: str, out: Path, gpus: queue.Queue, extra_env: dict) -> int:
-    """Run job ``name`` in a child process on the next free GPU; returns its exit code."""
-    gpu = str(gpus.get())
-    try:
-        print(f"[{name}] started on GPU {gpu}, log {out / name}.log", flush=True)
+def read_jsonl(path: Path) -> tuple[dict, list]:
+    """(case -> record, other lines: fingerprints and export status) of a job's .jsonl."""
+    recs, meta = {}, []
+    if path.exists():
+        for line in path.read_text().splitlines():
+            x = json.loads(line)
+            if "case" in x:
+                recs[x["case"]] = x
+            else:
+                meta.append(x)
+    return recs, meta
+
+
+def case_order(cfg: dict, out: Path, is_max: bool) -> list[list]:
+    """``[[case, source], ...]`` in this sweep's fixed shuffled order, checked against ``out/order.json``."""
+    if is_max:
+        manifest = json.loads((Path(cfg["libero_max_root"]) / cfg["manifest"]).read_text())
+        cases = []
+        for source in SOURCES:
+            group = [
+                x["case_id"]
+                for x in manifest["cases"]
+                if (x.get("substrate_variant", {}).get("benchmark") == "LIBERO-PRO") == (source == "pro")
+            ]
+            cases += [[c, source] for c in group[: cfg.get("max_cases")]]
+    else:
+        cases = [[f"{t}/{e}", None] for t in range(N_TASKS[cfg["task_suite"]]) for e in range(cfg["num_episodes"])]
+    random.Random(cfg["seed"]).shuffle(cases)
+    path = out / "order.json"
+    if path.exists() and json.loads(path.read_text()) != cases:
+        msg = f"{path} is from a different benchmark/task_suite/num_episodes/seed; use a new out_dir"
+        raise ValueError(msg)
+    path.write_text(json.dumps(cases))
+    return cases
+
+
+class Worker:
+    """Subprocess serving one job; holds a GPU from ``gpus`` until closed."""
+
+    def __init__(self, job: str, out: Path, gpus: queue.Queue, extra_env: dict) -> None:
+        self.gpus, self.gpu = gpus, str(gpus.get())
+        print(f"[{job}] started on GPU {self.gpu}, log {out / job}.log", flush=True)
         # Set before the child imports torch/robosuite (EGL render device also follows CUDA_VISIBLE_DEVICES).
-        env = os.environ | {"CUDA_VISIBLE_DEVICES": gpu, "ZE_AFFINITY_MASK": gpu} | extra_env
-        with (out / f"{name}.log").open("w") as log:
-            code = subprocess.run(
-                [sys.executable, __file__, sys.argv[1], name],
+        env = os.environ | {"CUDA_VISIBLE_DEVICES": self.gpu, "ZE_AFFINITY_MASK": self.gpu} | extra_env
+        with (out / f"{job}.log").open("a") as log:
+            self.proc = subprocess.Popen(
+                [sys.executable, __file__, sys.argv[1], job],
                 env=env,
-                stdout=log,
-                stderr=subprocess.STDOUT,
-                check=False,
-            ).returncode
-        print(f"[{name}] {'done' if code == 0 else f'FAILED (exit {code})'}", flush=True)
-        return code
-    finally:
-        gpus.put(gpu)
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=log,
+                text=True,
+            )
+
+    def evaluate(self, cases: list[str]) -> bool:
+        """Run ``cases``; False if the worker died."""
+        try:
+            self.proc.stdin.write(json.dumps(cases) + "\n")
+            self.proc.stdin.flush()
+        except BrokenPipeError:
+            return False
+        return self.proc.stdout.readline() == "done\n"
+
+    def close(self) -> None:
+        with contextlib.suppress(BrokenPipeError):
+            self.proc.stdin.close()
+        self.proc.wait()
+        self.gpus.put(self.gpu)
 
 
 def main() -> None:
     cfg = DEFAULTS | tomllib.loads(Path(sys.argv[1]).read_text())
-    # ponytail: cached JSONs are not keyed by task_suite/num_episodes/seed; use a new out_dir when changing them.
     out = Path(cfg["out_dir"])
     runs = {r["name"]: r for r in cfg["run"]}
     is_max = cfg["benchmark"] == "libero_max"
-    jobs = [f"{n}.{s}" for n in runs for s in SOURCES] if is_max else list(runs)
+    jobs = {n: [f"{n}.{s}" for s in SOURCES] if is_max else [n] for n in runs}
     if len(sys.argv) > 2:
         job = sys.argv[2]
         name, _, source = job.rpartition(".") if is_max else (job, "", None)
-        run_one(runs[name], cfg, out / f"{job}.json", source)
+        serve(runs[name], cfg, out, job, source)
         return
 
     out.mkdir(parents=True, exist_ok=True)
+    order = case_order(cfg, out, is_max)
+    keys, source_of = [c for c, _ in order], dict(order)
     gpus = queue.Queue()
     for g in cfg["gpus"]:
         gpus.put(g)
-    todo = [j for j in jobs if not (out / f"{j}.json").exists()]
-    with ThreadPoolExecutor(len(cfg["gpus"])) as pool:
-        list(pool.map(lambda j: launch(j, out, gpus, job_env(cfg, j.rpartition(".")[2]) if is_max else {}), todo))
+    workers: dict[str, Worker] = {}
+    active, failed, retired = set(runs), set(), set()
 
-    outcomes, rates, base = {}, {}, {}
-    if is_max:
-        pairs = {}  # run -> {case_id: [base, dynamic]} over both sources; runs with a failed job are left out
-        for name in runs:
-            if all((out / f"{name}.{s}.json").exists() for s in SOURCES):
-                pairs[name] = {
-                    k: v for s in SOURCES for k, v in json.loads((out / f"{name}.{s}.json").read_text()).items()
-                }
-        pairs = {n: p for n, p in pairs.items() if p}  # every case failed (see FAILED/status.json): drop, don't
-        common = sorted(set.intersection(*map(set, pairs.values()))) if pairs else []  # empty the intersection
-        for name, p in pairs.items():
-            outcomes[name] = [int(p[cid][1]) for cid in common]
-            rates[name] = 100 * sum(outcomes[name]) / max(len(common), 1)
-            base[name] = 100 * sum(p[cid][0] for cid in common) / max(len(common), 1)
-        print(f"\nLIBERO-MAX: {len(common)} cases completed by all runs; success % / ranking = Dynamic")
-    else:
-        for name in runs:
-            if not (path := out / f"{name}.json").exists():
-                continue  # failed, see its log
-            results = BenchmarkResults.from_json(path)
-            outcomes[name] = [int(ep["success"]) for t in results.task_results for ep in t.per_episode_data]
-            rates[name] = results.overall_success_rate
+    def job_source(job: str) -> str | None:
+        return job.rpartition(".")[2] if is_max else None
 
+    def close(job: str) -> None:
+        if (w := workers.pop(job, None)) is not None:
+            w.close()
+
+    def step(job: str, cases: list[str], keep: bool) -> bool:
+        if job not in workers:
+            workers[job] = Worker(job, out, gpus, job_env(cfg, job_source(job)) if is_max else {})
+        ok = workers[job].evaluate(cases)
+        if not (ok and keep):
+            close(job)
+        return ok
+
+    def collect() -> tuple[dict, int]:
+        """Records per run over the longest prefix of ``keys`` it has; cases that errored anywhere are skipped."""
+        recs = {
+            n: {c: r for j in jobs[n] for c, r in read_jsonl(out / f"{j}.jsonl")[0].items()}
+            for n in runs
+            if n not in failed
+        }
+        bad = {c for r in recs.values() for c, x in r.items() if "error" in x}
+        seq = [c for c in keys if c not in bad]
+        prefix = {n: next((i for i, c in enumerate(seq) if c not in r), len(seq)) for n, r in recs.items()}
+        return {n: [r[c] for c in seq[: prefix[n]]] for n, r in recs.items()}, len(bad)
+
+    upto = 0
+    try:
+        while active and upto < len(keys):
+            upto = min(upto + cfg["round_size"], len(keys))
+            todo = {}
+            for name in active:
+                for job in jobs[name]:
+                    done = read_jsonl(out / f"{job}.jsonl")[0]
+                    cases = [c for c in keys[:upto] if source_of[c] == job_source(job) and c not in done]
+                    if cases:
+                        todo[job] = cases
+            # Workers keep their quantized model between rounds only if every active job has its own GPU.
+            keep = sum(len(jobs[n]) for n in active) <= len(cfg["gpus"])
+            with ThreadPoolExecutor(max(len(todo), 1)) as pool:
+                ok = dict(zip(todo, pool.map(step, todo, todo.values(), [keep] * len(todo)), strict=True))
+            for job in [j for j, good in ok.items() if not good]:
+                name = job.rpartition(".")[0] if is_max else job
+                print(f"[{job}] FAILED, see its log; {name} is left out of the ranking", flush=True)
+                failed.add(name)
+                active.discard(name)
+                for j in jobs[name]:
+                    close(j)
+            outcomes = {n: [x["success"] for x in r] for n, r in collect()[0].items()}
+            claims = rank(outcomes, cfg["alpha"])
+            for name in sorted(active):
+                if all((name, m) in claims or (m, name) in claims for m in outcomes if m != name):
+                    active.discard(name)
+                    retired.add(name)
+                    for j in jobs[name]:
+                        close(j)
+                    print(f"[{name}] all pairs decided after {len(outcomes[name])} cases, retired", flush=True)
+            print(f"round {upto}/{len(keys)}: {len(claims)} claims, active {sorted(active)}", flush=True)
+    finally:
+        for job in list(workers):
+            close(job)
+
+    recs, n_bad = collect()
+    outcomes = {n: [x["success"] for x in r] for n, r in recs.items()}
     claims = rank(outcomes, cfg["alpha"])
     wins = Counter(a for a, _ in claims)
-    print(f"\n{'run':<30}{'  base %' if is_max else ''} {'success %':>9} {'wins':>5}")
-    for name in sorted(outcomes, key=lambda n: (wins[n], rates[n]), reverse=True):
-        b = f" {base[name]:>7.1f}" if is_max else ""
-        print(f"{name:<30}{b} {rates[name]:>9.1f} {wins[name]:>5}")
+
+    def pct(xs: list) -> float:
+        return 100 * sum(xs) / max(len(xs), 1)
+
+    reason = "all pairs decided" if not active else f"all {len(keys)} cases used, some pairs undecided"
+    print(f"\nStopped: {reason}." + (f" {n_bad} cases errored in some run and are left out." if n_bad else ""))
+    if is_max:
+        print("LIBERO-MAX: success % / ranking = Dynamic")
+    print(f"\n{'run':<30} {'cases':>5}{'  base %' if is_max else ''} {'success %':>9} {'wins':>5}  notes")
+    for name in sorted(outcomes, key=lambda n: (wins[n], pct(outcomes[n])), reverse=True):
+        meta = [m for j in jobs[name] for m in read_jsonl(out / f"{j}.jsonl")[1]]
+        notes = ["retired"] if name in retired else []
+        if len({m["fingerprint"] for m in meta if "fingerprint" in m}) > 1:
+            notes.append("fingerprint changed between workers")
+        if export := [m["export"] for m in meta if "export" in m]:
+            notes.append(f"IR: {export[-1]}")
+        b = f" {pct([x['base'] for x in recs[name]]):>7.1f}" if is_max else ""
+        print(f"{name:<30} {len(outcomes[name]):>5}{b} {pct(outcomes[name]):>9.1f} {wins[name]:>5}  {', '.join(notes)}")
+    if failed:
+        print(f"\nFailed (see logs): {', '.join(sorted(failed))}")
     print(f"\nSignificant at FWER <= {cfg['alpha']} (unlisted pairs are ties):")
     for a, b in sorted(claims):
         print(f"  {a} > {b}")
