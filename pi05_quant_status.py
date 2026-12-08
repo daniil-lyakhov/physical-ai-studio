@@ -39,21 +39,22 @@ names = list(runs)
 ok = {n: {c: r["success"] for c, r in rs.items() if r.get("success") is not None} for n, rs in runs.items()}
 has_base = any("base" in r for rs in runs.values() for r in rs.values())
 w = max([len(n) for n in names] + [3])
-print(f"{'run':<{w}}  cases  errors  success %" + ("  base %" if has_base else ""))
-for n in names:
+print(f"{'#':>2}  {'run':<{w}}  cases  errors  success %" + ("  base %" if has_base else ""))
+for i, n in enumerate(names, 1):
     o = ok[n]
-    line = f"{n:<{w}}  {len(o):>5}  {len(runs[n]) - len(o):>6}  {100 * sum(o.values()) / max(len(o), 1):9.1f}"
+    line = f"{i:>2}  {n:<{w}}  {len(o):>5}  {len(runs[n]) - len(o):>6}  {100 * sum(o.values()) / max(len(o), 1):9.1f}"
     if has_base:
         base = [r["base"] for r in runs[n].values() if "base" in r]
         line += f"  {100 * sum(base) / max(len(base), 1):6.1f}"
     print(line)
 
-print("\nDisagreements: row succeeded, column failed (cases both played; McNemar's discordant counts)\n")
-cw = max([len(n) for n in names] + [4]) + 2  # fits 4-digit counts
-print(f"{'':<{w}}" + "".join(f"{n:>{cw}}" for n in names))
-for a in names:
+print("\nRow vs column, wins/losses: row succeeded and column failed / the reverse (cases both played)\n")
+cw = 11  # fits 4-digit/4-digit
+print(f"{'':>2}  {'':<{w}}" + "".join(f"{j:>{cw}}" for j in range(1, len(names) + 1)))
+for i, a in enumerate(names, 1):
     cells = []
     for b in names:
         common = ok[a].keys() & ok[b].keys()
-        cells.append("-" if a == b else str(sum(ok[a][c] > ok[b][c] for c in common)))
-    print(f"{a:<{w}}" + "".join(f"{x:>{cw}}" for x in cells))
+        wins, losses = sum(ok[a][c] > ok[b][c] for c in common), sum(ok[a][c] < ok[b][c] for c in common)
+        cells.append("-" if a == b else f"{wins}/{losses}")
+    print(f"{i:>2}  {a:<{w}}" + "".join(f"{x:>{cw}}" for x in cells))
