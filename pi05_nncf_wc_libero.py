@@ -30,6 +30,7 @@ import torch
 from huggingface_hub import hf_hub_download
 from lerobot.datasets.lerobot_dataset import LeRobotDatasetMetadata
 from nncf import BackupMode, CompressWeightsMode, SensitivityMetric
+from nncf.quantization.algorithms.weight_compression.awq import AWQ
 from nncf.torch.function_hook import get_hook_storage
 from nncf.torch.function_hook.hook_executor_mode import FunctionHookMode
 from nncf.torch.model_creation import wrap_model
@@ -49,6 +50,23 @@ CALIB_REPO = "HuggingFaceVLA/libero"
 CALIB_FILES = range(0, 140, 10)
 FRAMES_PER_FILE = 8  # 14 files x 8 = 112 frames
 MODES = [CompressWeightsMode.INT8_ASYM, CompressWeightsMode.INT8_SYM, CompressWeightsMode.INT4_ASYM, CompressWeightsMode.INT4_SYM]
+
+_get_awq_data = AWQ._get_awq_data  # noqa: SLF001
+
+
+def _awq_data_same_call(self: AWQ, graph: Any, all_weight_params: list) -> dict:
+    """NNCF 3.4 bug workaround: the expert's layers run once per denoising step, so the graph has one node per call
+    sharing a weight. AWQ may pair the compressed (first-call) node with a later call's merge node, which has no
+    statistics (KeyError). Use the merge weight's compressed node instead: same call as the target."""
+    data = _get_awq_data(self, graph, all_weight_params)
+    node_of = {wp.weight_name: wp.node_with_weight for wp in all_weight_params}
+    for info in data.values():
+        if names := self._backend_entity.get_weight_names_and_port_ids(info.merge_node, graph):  # noqa: SLF001
+            info.merge_node = node_of.get(names[0][0], info.merge_node)
+    return data
+
+
+AWQ._get_awq_data = _awq_data_same_call  # noqa: SLF001
 
 
 def compress(model: torch.nn.Module, calib: list[Any], **kwargs: Any) -> torch.nn.Module:
