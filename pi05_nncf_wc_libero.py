@@ -29,6 +29,7 @@ from nncf.quantization.advanced_parameters import AdvancedCompressionParameters,
 from nncf.quantization.algorithms.weight_compression.awq import AWQ
 from nncf.torch.function_hook import get_hook_storage
 from nncf.torch.function_hook.hook_executor_mode import FunctionHookMode
+from nncf.torch.graph import operator_metatypes as om
 from nncf.torch.model_creation import wrap_model
 
 from physicalai.benchmark.gyms import LiberoBenchmark
@@ -70,6 +71,36 @@ def compress(model: torch.nn.Module, calib: list[Any], **kwargs: Any) -> torch.n
     return nncf.compress_weights(model, dataset=nncf.Dataset(calib, lambda x: (x,)), **kwargs)
 
 
+def scope_ignored(model: torch.nn.Module, example: Any, regex: str, weighted_only: bool = True) -> tuple[Any, nncf.IgnoredScope]:
+    """Wrap ``model`` and ignore every op node outside ``regex``: only ops with a weight if ``weighted_only``, else all.
+
+    Op node names drop ModuleList indices, so match on the traced weight node feeding each op instead.
+    """
+    model = wrap_model(model, example_input=(example,), trace_parameters=True)
+    graph = model.get_graph()
+    ignored = []
+    for node in graph.get_all_nodes():
+        if node.metatype in (om.PTInputNoopMetatype, om.PTOutputNoopMetatype, om.PTConstNoopMetatype):
+            continue
+        weights = [p.node_name for p in graph.get_previous_nodes(node) if p.node_name.endswith(".weight")]
+        if weights and re.match(regex, weights[0].removesuffix(".weight")):
+            continue
+        if weights or not weighted_only:
+            ignored.append(node.node_name)
+    return model, nncf.IgnoredScope(names=ignored)
+
+
+def hook_predict(model: torch.nn.Module) -> None:
+    """NNCF hooks run only inside the wrapped forward(); the policy calls predict_action_chunk directly."""
+    predict = model.predict_action_chunk
+
+    def predict_action_chunk(batch: dict[str, Any]) -> torch.Tensor:
+        with FunctionHookMode(model=model, hook_storage=get_hook_storage(model)):
+            return predict(batch)
+
+    model.predict_action_chunk = predict_action_chunk
+
+
 def quantize(policy: Pi05, mode: str = CompressWeightsMode.INT8_ASYM.value, aligned: bool = False, **kwargs: Any) -> None:
     """Compress ``policy.model`` in place; ``kwargs`` are ``nncf.compress_weights`` args, enums as their string values.
 
@@ -89,28 +120,12 @@ def quantize(policy: Pi05, mode: str = CompressWeightsMode.INT8_ASYM.value, alig
     print(f"[nncf] mode={mode.value} aligned={aligned} {kwargs} on {len(calib)} calib frames", flush=True)
     model = policy.model
     if aligned:
-        # Op node names drop ModuleList indices, so match on the traced weight node feeding each op instead.
-        model = wrap_model(model, example_input=(calib[0],), trace_parameters=True)
-        graph = model.get_graph()
-        ignored = []
-        for node in graph.get_all_nodes():
-            weights = [p.node_name for p in graph.get_previous_nodes(node) if p.node_name.endswith(".weight")]
-            if weights and not re.match(ALIGNED_RE, weights[0].removesuffix(".weight")):
-                ignored.append(node.node_name)
-        kwargs["ignored_scope"] = nncf.IgnoredScope(names=ignored)
+        model, kwargs["ignored_scope"] = scope_ignored(model, calib[0], ALIGNED_RE)
     else:
         # SigLIP casts pixels to patch_embedding.weight.dtype, which compression turns into uint8.
         kwargs.setdefault("ignored_scope", nncf.IgnoredScope(patterns=[".*patch_embedding.*"]))
-    model = policy.model = compress(model, calib, mode=mode, **kwargs)
-
-    # NNCF decompresses weights only inside the wrapped forward(); the policy calls predict_action_chunk directly.
-    predict = model.predict_action_chunk
-
-    def predict_action_chunk(batch: dict[str, Any]) -> torch.Tensor:
-        with FunctionHookMode(model=model, hook_storage=get_hook_storage(model)):
-            return predict(batch)
-
-    model.predict_action_chunk = predict_action_chunk
+    policy.model = compress(model, calib, mode=mode, **kwargs)
+    hook_predict(policy.model)
 
 
 def parse_args() -> argparse.Namespace:

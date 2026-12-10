@@ -62,6 +62,49 @@ def check_nncf_wc(policy, run: dict) -> dict:
     return decomp
 
 
+def check_nncf_ptq(policy, run: dict) -> dict:
+    """INT8 fake-quant: per-output-channel weight quantizers on exactly the scope's weights, per-tensor activation
+    quantizers (one per expert call: 10 denoising steps), SmoothQuant on the PaliGemma layers only."""
+    import torch
+    from nncf.torch.function_hook import get_hook_storage
+
+    from pi05_nncf_ptq_libero import SCOPES
+    from pi05_quant_rank import probe_actions
+
+    model = policy.model
+    mods = {n: m for n, m in get_hook_storage(model).named_modules() if n.count(".") == 2}
+    w_q = {n: m for n, m in mods.items() if n.startswith("pre_hooks.") and n.endswith("__1.0")}  # linear port 1
+    a_q = {n: m for n, m in mods.items() if "Quantizer" in type(m).__name__ and n not in w_q}
+    sq = {n: m for n, m in mods.items() if type(m).__name__ == "SQMultiply"}
+    assert len(w_q) + len(a_q) + len(sq) == len(mods), sorted(set(mods) - set(w_q) - set(a_q) - set(sq))[:3]
+
+    # Which weight each quantizer sees (op names carry no layer index).
+    ptr = {p.data_ptr(): n.removesuffix(".weight") for n, p in model.named_parameters()}
+    seen = {}
+    hooks = [m.register_forward_hook(lambda _m, i, _o, n=n: seen.update({n: ptr.get(i[0].data_ptr())})) for n, m in w_q.items()]
+    probe_actions(policy)
+    for h in hooks:
+        h.remove()
+    scope = {n for n, m in model.named_modules() if isinstance(m, torch.nn.Linear) and re.match(SCOPES[run["scope"]], n)}
+    expert = run["scope"] == "aligned"
+    assert len(scope) == (2 if expert else 1) * 7 * LAYERS, len(scope)
+    assert set(seen.values()) == scope, (sorted(set(seen.values()) - scope)[:3], sorted(scope - set(seen.values()))[:3])
+    for n, m in w_q.items():
+        out = model.get_parameter(f"{seen[n]}.weight").shape[0]
+        assert m.num_bits == 8 and m.per_channel and tuple(m.scale.shape) == (out, 1), (n, m)
+    for n, m in a_q.items():
+        assert m.num_bits == 8 and not m.per_channel, (n, m)
+
+    # SmoothQuant pairs q/k/v and gate/up (shared input): 4 per PaliGemma layer; the expert's weights are shared
+    # across steps, which SmoothQuant skips. Hence 7 A quantizers per PaliGemma layer, 4 per expert layer and step.
+    n_steps = model.snapflow_num_inference_steps(model._num_inference_steps)  # noqa: SLF001
+    assert len(sq) == 4 * LAYERS, len(sq)
+    assert len(a_q) == 7 * LAYERS + expert * 4 * LAYERS * n_steps, len(a_q)
+    assert len(w_q) == 7 * LAYERS + expert * 7 * LAYERS * n_steps, len(w_q)
+    print(f"[nncf_ptq] {len(scope)} weights INT8 per channel ({len(w_q)} calls), {len(a_q)} A quantizers per tensor, {len(sq)} SmoothQuant")
+    return mods
+
+
 def check_qvla(policy, run: dict) -> dict:
     """Each row zero or on a 4/8-bit per-row grid (else FP); parameter-weighted average bits within budget."""
     import pi05_qvla_libero as m

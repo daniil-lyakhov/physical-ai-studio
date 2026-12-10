@@ -35,6 +35,7 @@ without (Base) and with (Dynamic) a scene change, and runs are ranked on Dynamic
 from __future__ import annotations
 
 import contextlib
+import fcntl
 import hashlib
 import importlib
 import json
@@ -73,6 +74,7 @@ DEFAULTS = {
     # Calibration frames: FP Base rollouts of this manifest's cases whose (suite, task, init state) is not in `manifest`
     "sources": ["plus", "pro"],  # libero_max: source groups to play; one worker per run and source
     "query_interval": 5,  # actions executed per query, LIBERO-MAX's pi0.5 (openpi) setting
+    "sequential_load": False,  # workers load and quantize the model one at a time (host RAM peaks there)
     # "max_cases": 2,  # per source, for smoke tests
 }
 
@@ -389,10 +391,13 @@ def serve(run: dict, cfg: dict, out: Path, job: str, source: str | None) -> None
             np.float_ = np.float64  # LIBERO-Plus still uses the NumPy 1.x alias
         import libero.libero.envs  # noqa: F401
 
-    policy = load_policy(cfg)
-    gpu = os.environ.get("CUDA_VISIBLE_DEVICES")
-    print(f"[{job}] {cfg['checkpoint']} on {policy.device} (GPU {gpu}), {run}", flush=True)
-    apply_method(policy, run, cfg)
+    with (out / ".load.lock").open("w") as lock:
+        if cfg["sequential_load"]:
+            fcntl.flock(lock, fcntl.LOCK_EX)  # released on close, also if the worker dies
+        policy = load_policy(cfg)
+        gpu = os.environ.get("CUDA_VISIBLE_DEVICES")
+        print(f"[{job}] {cfg['checkpoint']} on {policy.device} (GPU {gpu}), {run}", flush=True)
+        apply_method(policy, run, cfg)
 
     path = out / f"{job}.jsonl"
     log = [{"run": run, "fingerprint": fingerprint(policy)}]
@@ -458,13 +463,13 @@ class Worker:
     """Subprocess serving one job; holds a GPU from ``gpus`` until closed."""
 
     def __init__(self, job: str, out: Path, gpus: queue.Queue, extra_env: dict) -> None:
-        self.gpus, self.gpu = gpus, str(gpus.get())
+        self.job, self.gpus, self.gpu = job, gpus, str(gpus.get())
         print(f"[{job}] started on GPU {self.gpu}, log {out / job}.log", flush=True)
         # Set before the child imports torch/robosuite (EGL render device also follows CUDA_VISIBLE_DEVICES).
         env = os.environ | {"CUDA_VISIBLE_DEVICES": self.gpu, "ZE_AFFINITY_MASK": self.gpu} | extra_env
         with (out / f"{job}.log").open("a") as log:
             self.proc = subprocess.Popen(
-                [sys.executable, __file__, sys.argv[1], job],
+                [sys.executable, "-X", "faulthandler", __file__, sys.argv[1], job],  # segfaults dump a traceback
                 env=env,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
@@ -478,8 +483,13 @@ class Worker:
             self.proc.stdin.write(json.dumps(cases) + "\n")
             self.proc.stdin.flush()
         except BrokenPipeError:
-            return False
-        return self.proc.stdout.readline() == "done\n"
+            pass
+        else:
+            if self.proc.stdout.readline() == "done\n":
+                return True
+        # A signal leaves no traceback in the log: -9 is SIGKILL (usually the OOM killer), -11 a segfault.
+        print(f"[{self.job}] worker exited with code {self.proc.wait()}", flush=True)
+        return False
 
     def close(self) -> None:
         with contextlib.suppress(BrokenPipeError):
@@ -550,6 +560,8 @@ class SweepLog:
 
     def __init__(self, out: Path, jobs: dict[str, list[Job]], source_of: dict[str, str | None]) -> None:
         self.out, self.jobs, self.source_of = out, jobs, source_of
+        # Cases that errored before this invocation (e.g. a missing asset, since fixed): played once more on resume.
+        self.retry = {(j, c) for js in jobs.values() for j in js for c, r in self._read(j)[0].items() if "error" in r}
 
     def _read(self, job: Job) -> tuple[dict, list]:
         """(case -> record, other lines: config, fingerprint, export status) of the job's .jsonl."""
@@ -565,9 +577,11 @@ class SweepLog:
         return recs, meta
 
     def pending(self, job: Job, cases: list[str]) -> list[str]:
-        """``cases`` from the job's source that are not in its .jsonl yet."""
+        """``cases`` from the job's source that are not in its .jsonl yet, or errored before this invocation."""
         done = self._read(job)[0]
-        return [c for c in cases if self.source_of[c] == job.source and c not in done]
+        todo = [c for c in cases if self.source_of[c] == job.source and (c not in done or (job, c) in self.retry)]
+        self.retry -= {(job, c) for c in todo}
+        return todo
 
     def records(self) -> dict[str, dict[str, dict]]:
         """run -> case -> record, all jobs of a run merged."""
