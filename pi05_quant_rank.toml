@@ -22,6 +22,7 @@ method = "nncf_wc"
 mode = "int4_sym"
 awq = true
 scale_estimation = true
+group_size_fallback_mode = "ignore"  # SigLIP fc2 (4304 in, not divisible by 128) stays FP
 
 [[run]]
 name = "qvla_w4"

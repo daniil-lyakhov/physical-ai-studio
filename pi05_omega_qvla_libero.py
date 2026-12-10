@@ -112,24 +112,32 @@ def build_expert_pack(
     for i, name in enumerate(names, 1):
         if i % 20 == 0 or i == len(names):
             print(f"[expert] quantized {i}/{len(names)} layers", flush=True)
-        w = mods[name].weight.float()
-        rot, rot_out, r_in_blocks, perm, r_out_blocks = build_a2lite_rotation(w, block, block, w.device)
-        w_r = w @ rot if rot_out is None else rot_out @ w @ rot
-        x = [torch.cat(acts[name].pop(t)).to(w.device) @ rot for t in range(n_steps)]
-        x_all = torch.cat(x)
-        h = x_all.T @ x_all / len(x_all)
-        w_q = gptq_quantize_weight(w_r, h, bits=w_bits, block_size=128, damp_percent=0.05, err_comp_gamma=0.0)
-        table = torch.stack([torch.quantile(xt.abs(), act_pct / 100, dim=0).clamp_min(1e-6) for xt in x]) / qmax(a_bits)
-        pack[name] = {
-            "weight_res_q": w_q.half().cpu(),
-            "act_scale_table": table.cpu(),
-            "duquant_rotation_blocks": r_in_blocks.half().cpu(),
-            "duquant_rotation_perm": perm.cpu(),
-        }
-        if r_out_blocks is not None:
-            pack[name]["duquant_rotation_out_blocks"] = r_out_blocks.half().cpu()
+        steps = [torch.cat(acts[name].pop(t)) for t in range(n_steps)]
+        pack[name] = pack_layer(mods[name].weight, steps, w_bits, a_bits, block, act_pct)
     torch.save(pack, path)
     logging.info("Expert pack (%d layers, %d frames) written to %s", len(pack), len(frames), path)
+
+
+@torch.no_grad()
+def pack_layer(weight: torch.Tensor, steps: list[torch.Tensor], w_bits: int, a_bits: int, block: int, act_pct: float) -> dict:
+    """GptqLinear record for one layer from its FP inputs per denoising step, each (tokens, in_features)."""
+    w = weight.float()
+    rot, rot_out, r_in_blocks, perm, r_out_blocks = build_a2lite_rotation(w, block, block, w.device)
+    w_r = w @ rot if rot_out is None else rot_out @ w @ rot
+    x = [s.to(w.device) @ rot for s in steps]
+    x_all = torch.cat(x)
+    h = x_all.T @ x_all / len(x_all)
+    w_q = gptq_quantize_weight(w_r, h, bits=w_bits, block_size=128, damp_percent=0.05, err_comp_gamma=0.0)
+    table = torch.stack([torch.quantile(xt.abs(), act_pct / 100, dim=0).clamp_min(1e-6) for xt in x]) / qmax(a_bits)
+    record = {
+        "weight_res_q": w_q.half().cpu(),
+        "act_scale_table": table.cpu(),
+        "duquant_rotation_blocks": r_in_blocks.half().cpu(),
+        "duquant_rotation_perm": perm.cpu(),
+    }
+    if r_out_blocks is not None:
+        record["duquant_rotation_out_blocks"] = r_out_blocks.half().cpu()
+    return record
 
 
 def quantize(policy: Pi05, w_bits: int = 4, a_bits: int = 4, block: int = 64, act_pct: float = 99.9) -> None:

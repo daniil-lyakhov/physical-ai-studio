@@ -25,6 +25,7 @@ from typing import Any
 import nncf
 import torch
 from nncf import BackupMode, CompressWeightsMode, SensitivityMetric
+from nncf.quantization.advanced_parameters import AdvancedCompressionParameters, GroupSizeFallbackMode
 from nncf.quantization.algorithms.weight_compression.awq import AWQ
 from nncf.torch.function_hook import get_hook_storage
 from nncf.torch.function_hook.hook_executor_mode import FunctionHookMode
@@ -78,6 +79,10 @@ def quantize(policy: Pi05, mode: str = CompressWeightsMode.INT8_ASYM.value, alig
     for key, enum in (("sensitivity_metric", SensitivityMetric), ("backup_mode", BackupMode)):
         if key in kwargs:
             kwargs[key] = enum(kwargs[key])
+    if "group_size_fallback_mode" in kwargs:  # e.g. SigLIP fc2 (4304 in) is not divisible by 128
+        kwargs["advanced_parameters"] = AdvancedCompressionParameters(
+            group_size_fallback_mode=GroupSizeFallbackMode(kwargs.pop("group_size_fallback_mode"))
+        )
     # INT8 only needs one sample to trace the model.
     frames = calibration.frames(calibration.N if mode in {CompressWeightsMode.INT4_ASYM, CompressWeightsMode.INT4_SYM} else 1)
     calib = [policy._preprocessor(f.to(policy.device).to_dict()) for f in frames]  # noqa: SLF001

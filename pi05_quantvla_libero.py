@@ -191,7 +191,9 @@ def quantize(policy: Pi05, atm: bool = True, aligned: bool = False, **duquant: o
     tag = f"w{cfg['weight_bits']}a{cfg['act_bits']}_{hashlib.md5(key).hexdigest()[:8]}"
     qcfg = DuQuantConfig(**cfg, pack_dir=f"duquant_packed_pi05_libero_{tag}")
     if not atm:
-        wrap_layers(policy.model, qcfg)  # activation scales come from the first calib_batches eval forwards
+        wrap_layers(policy.model, qcfg)
+        # Freeze activation scales on calibration data; else the first eval forwards (test episodes) would set them.
+        predict_frames(policy, calibration.frames(qcfg.calib_batches))
         return
     expert = policy.model.paligemma_with_expert.gemma_expert.model
     frames = calibration.frames()

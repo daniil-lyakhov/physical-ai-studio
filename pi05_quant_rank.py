@@ -134,6 +134,11 @@ def job_env(cfg: dict, source: str) -> dict:
 
 def fingerprint(policy) -> str:
     """Hash of the action chunk for a fixed synthetic observation and noise: same quantized model, same hash."""
+    return hashlib.sha1(probe_actions(policy).float().cpu().numpy().tobytes()).hexdigest()[:12]
+
+
+def probe_actions(policy):
+    """Action chunk for a fixed synthetic observation and noise."""
     import torch
 
     from physicalai.data import Observation
@@ -157,7 +162,7 @@ def fingerprint(policy) -> str:
             policy.model.predict_action_chunk = predict
         else:
             del policy.model.predict_action_chunk
-    return hashlib.sha1(actions.float().cpu().numpy().tobytes()).hexdigest()[:12]
+    return actions
 
 
 def libero_runner(policy, cfg: dict, out: Path, job: str):
@@ -340,40 +345,54 @@ def libero_max_runner(policy, cfg: dict, case_root: Path):
     return run
 
 
+def load_policy(cfg: dict):
+    """FP Pi0.5 on the sweep's device, with the sweep's determinism settings."""
+    os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")  # before the first cuBLAS call
+    import torch
+
+    from physicalai.policies.pi05 import Pi05
+
+    device = cfg["device"] or ("cuda" if torch.cuda.is_available() else "xpu" if torch.xpu.is_available() else "cpu")
+    torch.use_deterministic_algorithms(True, warn_only=True)
+    torch.backends.cudnn.benchmark = False
+    torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = False
+    torch.manual_seed(cfg["seed"])
+    policy = Pi05(pretrained_name_or_path=cfg["checkpoint"])
+    policy.to(device)
+    policy.eval()
+    return policy
+
+
+def apply_method(policy, run: dict, cfg: dict) -> None:
+    """``pi05_<method>_libero.quantize(policy, **other run keys)``, from the same RNG state in every process."""
+    import numpy as np
+    import torch
+
+    random.seed(cfg["seed"])
+    np.random.seed(cfg["seed"])
+    torch.manual_seed(cfg["seed"])
+    if "method" in run:
+        params = {k: v for k, v in run.items() if k not in {"name", "method", "export_ir"}}
+        importlib.import_module(f"pi05_{run['method']}_libero").quantize(policy, **params)
+
+
 def serve(run: dict, cfg: dict, out: Path, job: str, source: str | None) -> None:
     """Worker: load and quantize once, then evaluate the case batches read from stdin (a JSON list per line)."""
     reply = os.fdopen(os.dup(1), "w", buffering=1)
     os.dup2(2, 1)  # every print (also the methods') goes to the log; the original stdout is the reply channel
-    os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")  # before the first cuBLAS call
-    import numpy as np
-    import torch
-
     if source is not None:
+        import numpy as np
+
         # Before the method modules: physicalai.gyms.libero imports LIBERO under `except ImportError`, which hides a
         # failure and leaves libero.libero half-imported ("cannot import name 'envs'" later).
         if not hasattr(np, "float_"):
             np.float_ = np.float64  # LIBERO-Plus still uses the NumPy 1.x alias
         import libero.libero.envs  # noqa: F401
 
-    from physicalai.policies.pi05 import Pi05
-
-    params = {k: v for k, v in run.items() if k not in {"name", "method", "export_ir"}}
-    device = cfg["device"] or ("cuda" if torch.cuda.is_available() else "xpu" if torch.xpu.is_available() else "cpu")
-    torch.use_deterministic_algorithms(True, warn_only=True)
-    torch.backends.cudnn.benchmark = False
-    torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = False
+    policy = load_policy(cfg)
     gpu = os.environ.get("CUDA_VISIBLE_DEVICES")
-    print(f"[{job}] {cfg['checkpoint']} on {device} (GPU {gpu}), method={run.get('method')} {params}", flush=True)
-    torch.manual_seed(cfg["seed"])
-    policy = Pi05(pretrained_name_or_path=cfg["checkpoint"])
-    policy.to(device)
-    policy.eval()
-    # Same RNG state entering quantize() in every process, whatever loading consumed.
-    random.seed(cfg["seed"])
-    np.random.seed(cfg["seed"])
-    torch.manual_seed(cfg["seed"])
-    if "method" in run:
-        importlib.import_module(f"pi05_{run['method']}_libero").quantize(policy, **params)
+    print(f"[{job}] {cfg['checkpoint']} on {policy.device} (GPU {gpu}), {run}", flush=True)
+    apply_method(policy, run, cfg)
 
     path = out / f"{job}.jsonl"
     log = [{"run": run, "fingerprint": fingerprint(policy)}]

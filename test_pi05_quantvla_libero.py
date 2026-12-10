@@ -2,9 +2,9 @@
 # Copyright (C) 2026 Intel Corporation
 # SPDX-License-Identifier: Apache-2.0
 
-"""Tests for pi05_quantvla_libero: DuQuant patching (long) and ATM/OHB calibration (fast).
+"""Tests for pi05_quantvla_libero: DuQuantLinear numerics and ATM/OHB calibration.
 
-Quick run: ``pytest test_pi05_quantvla_libero.py -m "not long"``
+Model-level checks (layers swapped, scales frozen) are in test_pi05_quant_rank.py.
 """
 
 from __future__ import annotations
@@ -21,25 +21,40 @@ from gr00t.quantization import DuQuantLinear  # noqa: E402
 from physicalai.policies.pi05.pi_gemma import PiGemmaForCausalLM  # noqa: E402
 
 
-@pytest.mark.long
-def test_quantize_patches_pi05(tmp_path) -> None:
-    m.QCFG.pack_dir = str(tmp_path)  # don't touch the real rotation cache
-    policy = m.Pi05(pretrained_name_or_path=m.CHECKPOINT)
-    policy.to("cuda" if torch.cuda.is_available() else "cpu")
-    m.quantize(policy.model)
+def _duquant(tmp_path, w_bits: int, a_bits: int) -> tuple[torch.nn.Linear, DuQuantLinear, torch.Tensor]:
+    """Tiny Linear wrapped with the script's QCFG, activation scale calibrated on one batch."""
+    torch.manual_seed(0)
+    lin = torch.nn.Linear(256, 128)
+    x = torch.randn(64, 256)
+    cfg = m.DuQuantConfig(**m.QCFG | {"weight_bits": w_bits, "act_bits": a_bits, "calib_batches": 1, "pack_dir": str(tmp_path)})
+    q = DuQuantLinear(lin, "tiny", cfg)
+    q(x)  # fills the calibrator, scale frozen from here on
+    return lin, q, x
 
-    patched = {n for n, mod in policy.model.named_modules() if isinstance(mod, DuQuantLinear)}
-    llm = "paligemma_with_expert.paligemma.model.language_model.layers"
-    expert = "paligemma_with_expert.gemma_expert.model.layers"
 
-    assert len(patched) == 18 * 7 + 18 * 3
-    assert f"{llm}.0.self_attn.q_proj" in patched
-    assert f"{llm}.17.mlp.down_proj" in patched
-    assert f"{expert}.0.mlp.gate_proj" in patched
-    assert f"{expert}.0.self_attn.q_proj" not in patched  # expert attention stays FP
-    assert not any("vision" in n for n in patched)
-    assert not any("layernorm" in n for n in patched)
-    assert "action_out_proj" not in patched
+def test_duquant_rotation_is_exact(tmp_path) -> None:
+    """No quantization (bits 0): permutation, rotation and row restore cancel, so all error is quantization error."""
+    lin, q, x = _duquant(tmp_path, 0, 0)
+    torch.testing.assert_close(q(x), lin(x), rtol=0, atol=1e-4)
+
+
+def test_duquant_w4a8(tmp_path) -> None:
+    """W4: <=16 levels per rotated weight row; A8 scale frozen after calibration; error bounded."""
+    lin, q, x = _duquant(tmp_path, 4, 8)
+    w = q._W_t_quantized.sort(dim=1).values  # noqa: SLF001
+    assert int(((w[:, 1:] != w[:, :-1]).sum(1) + 1).max()) <= 16
+    assert q._act_scale_initialized  # noqa: SLF001
+    y = q(x)
+    torch.testing.assert_close(q(x), y, rtol=0, atol=0)  # no state change at eval
+    rel = (y - lin(x)).norm() / lin(x).norm()
+    assert 0 < rel < 0.3, rel
+
+
+@pytest.mark.xfail(strict=True, reason="act scale is static per input channel: Q(x/s)*s @ Q(W)^T has no integer GEMM")
+def test_act_quant_is_int_gemm_realizable(tmp_path) -> None:
+    """Deployable A-quant needs a per-tensor/per-token scale (or s folded into W before W is quantized)."""
+    _, q, _ = _duquant(tmp_path, 4, 8)
+    assert q._act_scale.numel() != q.in_features  # noqa: SLF001
 
 
 def test_atm_calibration_tiny_expert() -> None:
