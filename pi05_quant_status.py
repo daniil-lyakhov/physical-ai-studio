@@ -21,11 +21,9 @@ import csv
 import json
 import time
 from collections import Counter
-from itertools import combinations
 from pathlib import Path
 
 from judge import Judge
-from stat_comparison import pvalue
 
 parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
 parser.add_argument("dirs", nargs="*", type=Path, default=[Path("pi05_quant_rank")], help="sweep out_dir(s)")
@@ -72,12 +70,19 @@ for d, rs in loaded.items():
 names = list(runs)
 
 judges = []  # (what it judges, Judge): all runs if paired, else one per dir
-groups = [(args.dirs[0], names)] if paired else [(d, [n for n in names if home[n] == d]) for d in args.dirs]
-for d, group in groups:
-    if len(group) > 1 and sweeps[d]["cases"]:
-        judge = Judge(group, [c for c, _ in sweeps[d]["cases"]], args.alpha)  # order.json: [case, source] pairs
-        judge.update({n: {c: r.get("success") for c, r in runs[n].items()} for n in group})
-        judges.append(("all dirs" if paired and len(args.dirs) > 1 else str(d), judge))
+groups = [(args.dirs, names)] if paired else [([d], [n for n in names if home[n] == d]) for d in args.dirs]
+for ds, group in groups:
+    # Same sweep, but each dir may have its own case order (a run stopped early covers a prefix of its own dir's
+    # order): judge on the order that keeps the most cases. Chosen from case counts only, not outcomes.
+    best = None
+    for d in ds:
+        if len(group) > 1 and sweeps[d]["cases"]:
+            judge = Judge(group, [c for c, _ in sweeps[d]["cases"]], args.alpha)  # order.json: [case, source] pairs
+            judge.update({n: {c: r.get("success") for c, r in runs[n].items()} for n in group})
+            if best is None or sum(map(len, judge.cases.values())) > sum(map(len, best[1].cases.values())):
+                best = (d, judge)
+    if best:
+        judges.append((f"case order of {best[0]}" if len(ds) > 1 else str(best[0]), best[1]))
 claims = set().union(*(j.claims for _, j in judges))
 
 ok = {n: {c: r["success"] for c, r in rs.items() if r.get("success") is not None} for n, rs in runs.items()}
@@ -117,21 +122,13 @@ for i, a in enumerate(names, 1):
     print(f"{i:>2}  {a:<{w}}" + "".join(f"{x:>{cw}}" for x in cells))
 
 for title, judge in judges:
-    print(f"\nJudge, {title}: FWER <= {args.alpha}, each run on the prefix of the case order it has finished")
-    if judge.excluded:
-        print(f"  {len(judge.excluded)} cases errored in some run and are left out")
-    print(f"  {'run':<{w}}  cases  success %  wins")
+    print(f"\nDecisions ({title}, FWER <= {args.alpha}); pairs not listed are undecided:")
     for s in judge.standings():
-        print(f"  {s.name:<{w}}  {s.cases:>5}  {s.success:9.1f}  {s.wins:>4}" + ("  all pairs decided" * s.retired))
         rows[s.name] |= {"judged cases": s.cases, "wins": s.wins, "all pairs decided": s.retired}
     for a, b in sorted(judge.claims):
         print(f"  {a} > {b}")
-    for a, b in combinations(judge.outcomes, 2):
-        if not judge.decided(a, b):
-            n = min(len(judge.outcomes[a]), len(judge.outcomes[b]))
-            oa, ob = judge.outcomes[a][:n], judge.outcomes[b][:n]
-            p = min(pvalue(oa, ob), pvalue(ob, oa))
-            print(f"  {a} ~ {b}: undecided, p = {p:.3f} on {n} cases (before Holm)")
+    if not judge.claims:
+        print("  none")
 
 if args.csv:
     with args.csv.open("w", newline="") as f:
