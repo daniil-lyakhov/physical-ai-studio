@@ -97,6 +97,7 @@ ok = {n: {c: r["success"] for c, r in rs.items() if r.get("success") is not None
 has_base = any("base" in r for rs in runs.values() for r in rs.values())
 w = max([len(n) for n in names] + [3])
 rows = {}  # run -> CSV row
+decided = {}  # run -> decided_<csv> row
 print(f"{'#':>2}  {'run':<{w}}  cases  errors  success %" + ("  base %" if has_base else ""))
 for i, n in enumerate(names, 1):
     o = ok[n]
@@ -151,13 +152,16 @@ for title, judge in judges:
             n = min(len(x), len(y))
             wins, losses, p = peak(x[:n], y[:n])
             cells.append(f"{wins}/{losses} ({p:.3f})" if win else f"{losses}/{wins} ({p:.3f})")
-            rows[a][f"decided vs {b}"] = cells[-1]
+            decided.setdefault(a, {"dir": str(home[a]), "run": a})[f"vs {b}"] = cells[-1]
         print(f"{names.index(a) + 1:>2}  {a:<{w}}" + "".join(f"{x:>{cw + 3}}" for x in cells))
 
 if args.csv:
-    with args.csv.open("w", newline="") as f:
-        fields = sorted(dict.fromkeys(k for r in rows.values() for k in r), key=lambda k: k.startswith("vs ") + 2 * k.startswith("decided vs "))
-        writer = csv.DictWriter(f, fieldnames=fields)
-        writer.writeheader()
-        writer.writerows(rows.values())
-    print(f"\nwrote {args.csv}")
+    for path, table in [(args.csv, rows), (args.csv.with_name(f"decided_{args.csv.name}"), decided)]:
+        if not table:
+            continue
+        with path.open("w", newline="") as f:
+            fields = sorted(dict.fromkeys(k for r in table.values() for k in r), key=lambda k: k.startswith("vs "))
+            writer = csv.DictWriter(f, fieldnames=fields)
+            writer.writeheader()
+            writer.writerows(table.values())
+        print(f"\nwrote {path}")
