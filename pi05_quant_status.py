@@ -27,7 +27,7 @@ from collections import Counter
 from pathlib import Path
 
 from judge import Judge
-from stat_comparison import CORRECTIONS
+from stat_comparison import CORRECTIONS, peak
 
 parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
 parser.add_argument("dirs", nargs="*", type=Path, default=[Path("pi05_quant_rank")], help="sweep out_dir(s)")
@@ -135,10 +135,28 @@ for title, judge in judges:
         rows[s.name] |= {"judged cases": s.cases, "wins": s.wins, "all pairs decided": s.retired}
     for line in judge.grouped_claims() or ["none"]:
         print(f"  {line}")
+    if not judge.claims:
+        continue
+    print("\nAt decision: row wins/losses up to where the judge's evidence peaked (p there); blank: undecided\n")
+    group = [n for n in names if n in judge.outcomes]
+    print(f"{'':>2}  {'':<{w}}" + "".join(f"{names.index(b) + 1:>{cw + 3}}" for b in group))
+    for a in group:
+        cells = []
+        for b in group:
+            win = (a, b) in judge.claims
+            if not win and (b, a) not in judge.claims:
+                cells.append("-" if a == b else "")
+                continue
+            x, y = (judge.outcomes[a], judge.outcomes[b]) if win else (judge.outcomes[b], judge.outcomes[a])
+            n = min(len(x), len(y))
+            wins, losses, p = peak(x[:n], y[:n])
+            cells.append(f"{wins}/{losses} ({p:.3f})" if win else f"{losses}/{wins} ({p:.3f})")
+            rows[a][f"decided vs {b}"] = cells[-1]
+        print(f"{names.index(a) + 1:>2}  {a:<{w}}" + "".join(f"{x:>{cw + 3}}" for x in cells))
 
 if args.csv:
     with args.csv.open("w", newline="") as f:
-        fields = sorted(dict.fromkeys(k for r in rows.values() for k in r), key=lambda k: k.startswith("vs "))
+        fields = sorted(dict.fromkeys(k for r in rows.values() for k in r), key=lambda k: k.startswith("vs ") + 2 * k.startswith("decided vs "))
         writer = csv.DictWriter(f, fieldnames=fields)
         writer.writeheader()
         writer.writerows(rows.values())

@@ -44,6 +44,15 @@ def evalue(a: Sequence[int], b: Sequence[int], prior: tuple[float, float] = (1.0
     return float(np.exp(_log_e(a, b, prior)[-1]))
 
 
+def peak(a: Sequence[int], b: Sequence[int], prior: tuple[float, float] = (1.0, 1.0)) -> tuple[int, int, float]:
+    """(a wins, b wins, p) up to where the evidence for "a beats b" peaked, i.e. the score ``pvalue`` is based on."""
+    log_e = _log_e(a, b, prior)
+    k = int(log_e.argmax())
+    a, b = np.asarray(a), np.asarray(b)
+    wins = (a > b)[a != b][: k + 1]
+    return int(wins.sum()), int(wins.size - wins.sum()), float(min(1.0, np.exp(-log_e[k])))
+
+
 def _log_e(a: Sequence[int], b: Sequence[int], prior: tuple[float, float]) -> np.ndarray:
     """log e-process after each discordant episode ([0.0] if there is none)."""
     a, b = np.asarray(a, dtype=int), np.asarray(b, dtype=int)
