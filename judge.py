@@ -124,8 +124,27 @@ class Judge:
         if self.failed:
             print(f"\nFailed (see logs): {', '.join(sorted(self.failed))}")
         print(f"\n{self.criterion()}; unlisted pairs are undecided:")
-        for a, b in sorted(self.claims):
-            print(f"  {a} > {b}")
+        for line in self.grouped_claims() or ["none"]:
+            print(f"  {line}")
+
+    def grouped_claims(self) -> list[str]:
+        """Claims as few lines like ``a > [b, c]`` / ``d < [a, b]``; a pair may appear twice.
+
+        Greedy cover: each line is one run with all its wins (>) or all its losses (<);
+        repeatedly take the line covering the most not-yet-shown pairs.
+        """
+        rank_of = {s.name: i for i, s in enumerate(self.standings())}  # best first
+        lines: dict[tuple[str, str], set[tuple[str, str]]] = {}
+        for a, b in self.claims:
+            lines.setdefault((a, ">"), set()).add((a, b))
+            lines.setdefault((b, "<"), set()).add((a, b))
+        left, out = set(self.claims), []
+        while left:
+            (run, sign), pairs = max(lines.items(), key=lambda kv: (len(kv[1] & left), kv[0][1] == ">", -rank_of[kv[0][0]]))
+            left -= pairs
+            others = sorted((b if sign == ">" else a for a, b in pairs), key=rank_of.get)
+            out.append(f"{run} {sign} [{', '.join(others)}]")
+        return out
 
     def criterion(self) -> str:
         """What the claims guarantee, e.g. ``holm (P(any claim wrong) <= 0.1)``."""

@@ -133,15 +133,8 @@ for title, judge in judges:
     print(f"\nDecisions ({title}, {judge.criterion()}); pairs not listed are undecided:")
     for s in judge.standings():
         rows[s.name] |= {"judged cases": s.cases, "wins": s.wins, "all pairs decided": s.retired}
-    rank_of = {s.name: i for i, s in enumerate(judge.standings())}  # best first
-    for a in sorted({a for a, _ in judge.claims}, key=rank_of.get):
-        losers = sorted((b for w, b in judge.claims if w == a), key=rank_of.get)
-        print(f"  {a} > [{', '.join(losers)}]")
-    for b in sorted({b for _, b in judge.claims}, key=rank_of.get):
-        winners = sorted((a for a, l in judge.claims if l == b), key=rank_of.get)
-        print(f"  {b} < [{', '.join(winners)}]")
-    if not judge.claims:
-        print("  none")
+    for line in judge.grouped_claims() or ["none"]:
+        print(f"  {line}")
 
 if args.csv:
     with args.csv.open("w", newline="") as f:
