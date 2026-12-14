@@ -4,17 +4,23 @@
 
 """Live status of a pi05_quant_rank.py sweep: success per run and pairwise disagreements. Read-only, safe mid-sweep.
 
-    env/bin/python pi05_quant_status.py int8_research/runs
+    env/bin/python pi05_quant_status.py int8_research/runs [--csv status.csv]
 
 Mid-round, runs may have played different cases; the disagreement matrix only counts cases both runs played.
+``--csv`` also writes the table: one row per run, plus a ``wins/losses vs <run>`` column per run.
 """
 
+import argparse
+import csv
 import json
-import sys
 import time
 from pathlib import Path
 
-out = Path(sys.argv[1] if len(sys.argv) > 1 else "pi05_quant_rank")
+parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+parser.add_argument("out", nargs="?", default="pi05_quant_rank")
+parser.add_argument("--csv", type=Path, help="also write the table to this CSV file")
+args = parser.parse_args()
+out = Path(args.out)
 runs: dict[str, dict[str, dict]] = {}  # run -> case -> record; LIBERO-MAX <run>.plus/.pro merged
 for f in sorted(out.glob("*.jsonl")):
     recs = runs.setdefault(f.name.split(".")[0], {})
@@ -37,13 +43,17 @@ names = list(runs)
 ok = {n: {c: r["success"] for c, r in rs.items() if r.get("success") is not None} for n, rs in runs.items()}
 has_base = any("base" in r for rs in runs.values() for r in rs.values())
 w = max([len(n) for n in names] + [3])
+rows = {}  # run -> CSV row
 print(f"{'#':>2}  {'run':<{w}}  cases  errors  success %" + ("  base %" if has_base else ""))
 for i, n in enumerate(names, 1):
     o = ok[n]
-    line = f"{i:>2}  {n:<{w}}  {len(o):>5}  {len(runs[n]) - len(o):>6}  {100 * sum(o.values()) / max(len(o), 1):9.1f}"
+    rate = 100 * sum(o.values()) / max(len(o), 1)
+    rows[n] = {"run": n, "cases": len(o), "errors": len(runs[n]) - len(o), "success %": round(rate, 1)}
+    line = f"{i:>2}  {n:<{w}}  {len(o):>5}  {len(runs[n]) - len(o):>6}  {rate:9.1f}"
     if has_base:
         base = [r["base"] for r in runs[n].values() if "base" in r]
-        line += f"  {100 * sum(base) / max(len(base), 1):6.1f}"
+        rows[n]["base %"] = round(100 * sum(base) / max(len(base), 1), 1)
+        line += f"  {rows[n]['base %']:6.1f}"
     print(line)
 
 print("\nRow vs column, wins/losses: row succeeded and column failed / the reverse (cases both played)\n")
@@ -55,4 +65,12 @@ for i, a in enumerate(names, 1):
         common = ok[a].keys() & ok[b].keys()
         wins, losses = sum(ok[a][c] > ok[b][c] for c in common), sum(ok[a][c] < ok[b][c] for c in common)
         cells.append("-" if a == b else f"{wins}/{losses}")
+        rows[a][f"wins/losses vs {b}"] = cells[-1]
     print(f"{i:>2}  {a:<{w}}" + "".join(f"{x:>{cw}}" for x in cells))
+
+if args.csv:
+    with args.csv.open("w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=list(rows[names[0]]) if names else ["run"])
+        writer.writeheader()
+        writer.writerows(rows.values())
+    print(f"\nwrote {args.csv}")
