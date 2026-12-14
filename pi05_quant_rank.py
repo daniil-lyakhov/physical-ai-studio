@@ -61,6 +61,8 @@ DEFAULTS = {
     "round_size": 20,  # cases per round; ranking and retiring happen between rounds
     "seed": 42,
     "alpha": 0.1,
+    "correction": "holm",  # holm | ebh | none, see stat_comparison.py; holm gets stricter with every added run
+    "vs": None,  # run name, e.g. "fp": only decide pairs with that run (fewer comparisons, looser bar)
     "device": None,  # None: cuda -> xpu -> cpu; keep it unindexed, runs are pinned via `gpus`
     "gpus": [0],  # physical GPU ids, one worker per GPU
     "out_dir": "pi05_quant_rank",
@@ -619,7 +621,7 @@ def main() -> None:
     out.mkdir(parents=True, exist_ok=True)
     order = case_order(cfg, out, is_max)
     keys, source_of = [c for c, _ in order], dict(order)
-    judge = Judge(runs, keys, cfg["alpha"], cfg["round_size"])
+    judge = Judge(runs, keys, cfg["alpha"], cfg["round_size"], cfg["correction"], cfg["vs"])
     sweep = SweepLog(out, jobs, source_of)
 
     with GpuPool(cfg["gpus"], out, lambda j: job_env(cfg, j.source) if j.source else {}) as pool:

@@ -15,18 +15,21 @@ Rules, independent of the statistics:
 1. Pairing: a run is compared on the longest prefix of ``order`` it has finished. A case that errored in any run
    is left out for every run, so element i of every outcome list is the same case.
 2. Decision: a pair is decided once ``method`` claims one run beats the other. Undecided pairs are ties.
-3. Retirement: a run whose pairs with every other run are all decided needs no more cases.
+3. Retirement: a run whose pairs with every other run are all decided needs no more cases (with ``vs``: only the
+   pairs with that run count).
 4. Standings: more claimed wins first, then higher success rate.
 
 The statistics are a ``Method``: ``(outcomes, alpha) -> {(winner, loser)}``. It must keep its error guarantee
 when called after every round (anytime-valid) and must accept outcome lists of different lengths (compare each
-pair on its common prefix). The default is ``stat_comparison.rank`` (McNemar e-process + Holm).
+pair on its common prefix). The default is ``stat_comparison.rank`` (McNemar e-process) with ``correction``
+(holm | ebh | none, see stat_comparison) and ``vs`` (only test pairs with that run).
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
+from functools import partial
 
 from stat_comparison import rank
 
@@ -44,9 +47,17 @@ class Standing:
 
 class Judge:
     def __init__(
-        self, runs: Iterable[str], order: list[str], alpha: float = 0.1, round_size: int = 20, method: Method = rank
+        self,
+        runs: Iterable[str],
+        order: list[str],
+        alpha: float = 0.1,
+        round_size: int = 20,
+        correction: str = "holm",
+        vs: str | None = None,
+        method: Method | None = None,
     ) -> None:
-        self.order, self.alpha, self.round_size, self.method = order, alpha, round_size, method
+        self.order, self.alpha, self.round_size, self.correction, self.vs = order, alpha, round_size, correction, vs
+        self.method = method or partial(rank, correction=correction, vs=vs)
         self.upto = 0  # cases of ``order`` handed out so far
         self.active = set(runs)  # runs that still need cases
         self.retired: set[str] = set()  # every pair decided
@@ -81,13 +92,16 @@ class Judge:
             self.cases[name] = seq[:n]
             self.outcomes[name] = [r[c] for c in seq[:n]]
         self.claims = set(self.method(self.outcomes, self.alpha))
-        done = [n for n in sorted(self.active) if all(self.decided(n, m) for m in results if m != n)]
+        done = [n for n in sorted(self.active) if all(self.decided(n, m) for m in results if m != n and self.tested(n, m))]
         self.active -= set(done)
         self.retired |= set(done)
         return done
 
     def decided(self, a: str, b: str) -> bool:
         return (a, b) in self.claims or (b, a) in self.claims
+
+    def tested(self, a: str, b: str) -> bool:
+        return self.vs is None or self.vs in (a, b)
 
     def standings(self) -> list[Standing]:
         rows = [
@@ -109,6 +123,12 @@ class Judge:
             print(f"{s.name:<30} {s.cases:>5}{cols} {s.success:>9.1f} {s.wins:>5}  {note}")
         if self.failed:
             print(f"\nFailed (see logs): {', '.join(sorted(self.failed))}")
-        print(f"\nSignificant at FWER <= {self.alpha} (unlisted pairs are ties):")
+        print(f"\n{self.criterion()}; unlisted pairs are undecided:")
         for a, b in sorted(self.claims):
             print(f"  {a} > {b}")
+
+    def criterion(self) -> str:
+        """What the claims guarantee, e.g. ``holm (P(any claim wrong) <= 0.1)``."""
+        what = {"holm": "P(any claim wrong)", "ebh": "expected share of wrong claims", "none": "P(a pair's claim wrong)"}
+        vs = f", only pairs with {self.vs}" if self.vs else ""
+        return f"{self.correction} ({what.get(self.correction, 'error')} <= {self.alpha}{vs})"

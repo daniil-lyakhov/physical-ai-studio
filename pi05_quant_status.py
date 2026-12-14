@@ -5,11 +5,14 @@
 """Live status of pi05_quant_rank.py sweeps: success per run, pairwise disagreements and the judge's verdict so far.
 Read-only, safe mid-sweep.
 
-    env/bin/python pi05_quant_status.py int8_research/runs [other/runs ...] [--alpha 0.1] [--csv status.csv]
+    env/bin/python pi05_quant_status.py int8_research/runs [other/runs ...] [--alpha 0.1] [--correction holm|ebh|none]
+        [--vs fp] [--csv status.csv]
 
 Mid-round, runs may have played different cases; the disagreement matrix only counts cases both runs played.
 The judge section ranks like the sweep does (judge.py, anytime-valid, so valid mid-sweep): each run on the longest
 prefix of the case order it has finished. Pass the sweep's ``--alpha``; it is not stored in the run dir.
+``--correction``: holm (default, as the sweep) gets stricter with every added run; ebh bounds the share of wrong claims,
+none each pair on its own (see stat_comparison.py). ``--vs fp`` decides only the pairs with fp.
 
 Several dirs: a run name found in more than one dir is shown as ``<dir>/<run>``. Runs are paired across dirs only
 if every ``order.json`` has the same sweep (the first dir's case order is used); otherwise cross-dir cells are ``n/a``
@@ -24,10 +27,13 @@ from collections import Counter
 from pathlib import Path
 
 from judge import Judge
+from stat_comparison import CORRECTIONS
 
 parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
 parser.add_argument("dirs", nargs="*", type=Path, default=[Path("pi05_quant_rank")], help="sweep out_dir(s)")
 parser.add_argument("--alpha", type=float, default=0.1, help="the sweep's alpha (default 0.1)")
+parser.add_argument("--correction", choices=CORRECTIONS, default="holm", help="see stat_comparison.py (default holm)")
+parser.add_argument("--vs", help="only decide pairs with this run, e.g. fp")
 parser.add_argument("--csv", type=Path, help="also write the table to this CSV file")
 args = parser.parse_args()
 
@@ -68,6 +74,8 @@ for d, rs in loaded.items():
         label = n if count[n] == 1 else f"{d}/{n}"
         runs[label], home[label] = recs, d
 names = list(runs)
+if args.vs and args.vs not in names:
+    parser.error(f"--vs {args.vs}: no such run, have {names}")
 
 judges = []  # (what it judges, Judge): all runs if paired, else one per dir
 groups = [(args.dirs, names)] if paired else [([d], [n for n in names if home[n] == d]) for d in args.dirs]
@@ -77,7 +85,7 @@ for ds, group in groups:
     best = None
     for d in ds:
         if len(group) > 1 and sweeps[d]["cases"]:
-            judge = Judge(group, [c for c, _ in sweeps[d]["cases"]], args.alpha)  # order.json: [case, source] pairs
+            judge = Judge(group, [c for c, _ in sweeps[d]["cases"]], args.alpha, correction=args.correction, vs=args.vs)
             judge.update({n: {c: r.get("success") for c, r in runs[n].items()} for n in group})
             if best is None or sum(map(len, judge.cases.values())) > sum(map(len, best[1].cases.values())):
                 best = (d, judge)
@@ -122,7 +130,7 @@ for i, a in enumerate(names, 1):
     print(f"{i:>2}  {a:<{w}}" + "".join(f"{x:>{cw}}" for x in cells))
 
 for title, judge in judges:
-    print(f"\nDecisions ({title}, FWER <= {args.alpha}); pairs not listed are undecided:")
+    print(f"\nDecisions ({title}, {judge.criterion()}); pairs not listed are undecided:")
     for s in judge.standings():
         rows[s.name] |= {"judged cases": s.cases, "wins": s.wins, "all pairs decided": s.retired}
     for a, b in sorted(judge.claims):
