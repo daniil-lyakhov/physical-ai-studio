@@ -133,8 +133,10 @@ for title, judge in judges:
     print(f"\nDecisions ({title}, {judge.criterion()}); pairs not listed are undecided:")
     for s in judge.standings():
         rows[s.name] |= {"judged cases": s.cases, "wins": s.wins, "all pairs decided": s.retired}
-    for a, b in sorted(judge.claims):
-        print(f"  {a} > {b}")
+    rank_of = {s.name: i for i, s in enumerate(judge.standings())}  # best first
+    for a in sorted({a for a, _ in judge.claims}, key=rank_of.get):
+        losers = sorted((b for w, b in judge.claims if w == a), key=rank_of.get)
+        print(f"  {a} > [{', '.join(losers)}]")
     if not judge.claims:
         print("  none")
 
