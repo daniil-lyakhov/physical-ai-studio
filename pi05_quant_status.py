@@ -160,7 +160,8 @@ if args.csv:
         if not table:
             continue
         with path.open("w", newline="") as f:
-            fields = sorted(dict.fromkeys(k for r in table.values() for k in r), key=lambda k: k.startswith("vs "))
+            keys = dict.fromkeys(k for r in table.values() for k in r)
+            fields = [k for k in keys if not k.startswith("vs ")] + [f"vs {n}" for n in names if f"vs {n}" in keys]
             writer = csv.DictWriter(f, fieldnames=fields)
             writer.writeheader()
             writer.writerows(table.values())
