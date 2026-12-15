@@ -109,7 +109,7 @@ class BucketSort(FrameSet):
 
     REPO, REVISION = "iMaxxgx/bucket-sort-mix-s26b", "a5cac3cfb4298a29898b79291872285124f56796"
     CAMERAS = ("overview", "gripper")
-    CACHE = Path.home() / ".cache" / "pi05_calibration"
+    CACHE = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "pi05_calibration"
 
     def tag(self, n: int) -> str:
         return hashlib.md5(repr((self.REPO, self.REVISION, n, self.SEED)).encode()).hexdigest()[:8]  # noqa: S324
