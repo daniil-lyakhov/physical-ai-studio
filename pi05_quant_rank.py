@@ -197,6 +197,12 @@ def serve(run: dict, cfg: dict, out: Path, job: str, source: str | None) -> None
         print(f"[{job}] {cfg['checkpoint']} on {policy.device} (GPU {gpu}), {run}", flush=True)
         with stage(job, f"quantizing ({run.get('method', 'none')})"):
             apply_method(policy, run, cfg)
+        if policy.device.type == "cuda":
+            import torch
+
+            torch.cuda.empty_cache()  # calibration leaves GBs cached; real2sim's sims render on the same GPU
+            gb = torch.cuda.memory_allocated() / 2**30, torch.cuda.memory_reserved() / 2**30
+            print(f"[{job}] GPU memory: {gb[0]:.1f} GB allocated, {gb[1]:.1f} GB reserved", flush=True)
 
     path = out / f"{job}.jsonl"
     with stage(job, "fingerprint"):

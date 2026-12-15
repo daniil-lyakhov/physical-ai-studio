@@ -10,6 +10,7 @@ The methods call ``tag()`` / ``frames()`` on the active set; pi05_quant_rank.app
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import io
 import json
@@ -118,12 +119,14 @@ class BucketSort(FrameSet):
         import numpy as np
 
         path = self.CACHE / f"bucket_sort_{self.tag(n)}.npz"
-        if not path.exists():
-            print(f"[calibration] bucket_sort: streaming {n} frames into {path}", flush=True)
-            self.CACHE.mkdir(parents=True, exist_ok=True)
-            tmp = path.with_name(f"{path.stem}.{os.getpid()}.tmp.npz")
-            np.savez(tmp, **self.decode(n))
-            tmp.replace(path)  # atomic: workers may race
+        self.CACHE.mkdir(parents=True, exist_ok=True)
+        with path.with_suffix(".lock").open("w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)  # one worker streams, the others wait and read its cache (HF rate limits)
+            if not path.exists():
+                print(f"[calibration] bucket_sort: streaming {n} frames into {path}", flush=True)
+                tmp = path.with_name(f"{path.stem}.{os.getpid()}.tmp.npz")
+                np.savez(tmp, **self.decode(n))
+                tmp.replace(path)
         with np.load(path) as z:
             a = {k: z[k] for k in z.files}
         return [self.observation({c: a[c][i] for c in self.CAMERAS}, a["state"][i], str(a["task"][i])) for i in range(n)]
