@@ -3,7 +3,7 @@
 # Run from the repo root: env/bin/python pi05_quant_rank.py int8_research/g4_real2sim.toml
 benchmark = "real2sim"
 checkpoint = "iMaxxgx/pi05-bucket-sort-runs/s26c/step16000.ckpt"  # SPS model: 48/60 on seeds 900001-060
-num_episodes = 100       # seeds 900001..; raise and rerun to continue
+num_episodes = 1000       # seeds 900001..; raise and rerun to continue
 round_size = 20
 seed = 42
 alpha = 0.1

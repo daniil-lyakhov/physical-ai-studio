@@ -56,8 +56,12 @@ def runner(policy, cfg: dict, out: Path, job: str, source: str | None):
     """``run(cases)`` -> (seed, record) pairs: real2sim/eval.sh on the seeds, against this worker's model over HTTP."""
     import real2sim_server
 
+    root = Path(cfg["real2sim_root"]).resolve()
+    if not (root / ".venv-sim" / "bin" / "python").exists():  # else every seed ends as "no result"
+        msg = f"{root}/.venv-sim/bin/python not found (a dangling link?): run bash {root}/setup.sh"
+        raise FileNotFoundError(msg)
     _, url = real2sim_server.serve(policy, info={"ckpt": cfg["checkpoint"], "run": job})
-    script = Path(cfg["real2sim_root"]).resolve() / "eval.sh"
+    script = root / "eval.sh"
     env = os.environ | {
         "GPU": os.environ.get("CUDA_VISIBLE_DEVICES", "0"),  # sims render on the worker's GPU
         "LIGHT": cfg["light"],

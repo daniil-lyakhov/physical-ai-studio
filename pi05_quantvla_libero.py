@@ -28,6 +28,7 @@ import json
 import logging
 import math
 import sys
+import time
 from collections.abc import Callable
 
 import torch
@@ -170,9 +171,11 @@ def apply_atm(expert: torch.nn.Module, factors: list[dict]) -> None:
 def predict_frames(policy: Pi05, frames: list) -> None:
     """One action chunk per frame, same noise each pass."""
     with torch.inference_mode():
-        for obs in frames:
+        for i, obs in enumerate(frames, 1):
             torch.manual_seed(SEED)
             policy.predict_action_chunk(obs.to(policy.device))
+            if i % 64 == 0:
+                print(f"[calib] {time.strftime('%H:%M:%S')} {i}/{len(frames)} frames", flush=True)
 
 
 def quantize(policy: Pi05, atm: bool = True, aligned: bool = False, **duquant: object) -> None:

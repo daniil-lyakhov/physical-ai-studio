@@ -86,6 +86,8 @@ def test_runner(tmp_path, monkeypatch):
         '  echo "{\\"seed\\": $s, \\"outcome\\": \\"$o\\", \\"sim_s\\": 1.5, \\"chunks\\": 3, \\"infer_ms\\": 9.0}"'
         ' >> "$1/results.jsonl"\ndone\n'
     )
+    (tmp_path / ".venv-sim" / "bin").mkdir(parents=True)
+    (tmp_path / ".venv-sim" / "bin" / "python").touch()
     monkeypatch.setenv("CALLS", str(tmp_path / "calls"))
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "2")
     monkeypatch.setattr(real2sim_server, "serve", lambda policy, info: (None, "http://fake"))
