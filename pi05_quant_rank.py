@@ -52,6 +52,7 @@ import queue
 import random
 import subprocess
 import sys
+import time
 import tomllib
 from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
@@ -163,8 +164,24 @@ def apply_method(policy, run: dict, cfg: dict) -> None:
         importlib.import_module(f"pi05_{run['method']}_libero").quantize(policy, **params)
 
 
+@contextlib.contextmanager
+def stage(job: str, what: str):
+    """Log the start and the duration of a worker stage."""
+    t = time.monotonic()
+    print(f"{time.strftime('%H:%M:%S')} [{job}] {what} ...", flush=True)
+    yield
+    print(f"{time.strftime('%H:%M:%S')} [{job}] {what}: done in {time.monotonic() - t:.0f} s", flush=True)
+
+
 def serve(run: dict, cfg: dict, out: Path, job: str, source: str | None) -> None:
     """Worker: load and quantize once, then evaluate the case batches read from stdin (a JSON list per line)."""
+    import ctypes
+    import signal
+
+    # PR_SET_PDEATHSIG: die with the sweep; an orphan would keep its GPU and .load.lock while it loads/quantizes
+    ctypes.CDLL(None).prctl(1, signal.SIGTERM)
+    if os.getppid() == 1:
+        sys.exit("sweep process already gone")
     reply = os.fdopen(os.dup(1), "w", buffering=1)
     os.dup2(2, 1)  # every print (also the methods') goes to the log; the original stdout is the reply channel
     bench = benchmark_module(cfg["benchmark"])
@@ -172,18 +189,23 @@ def serve(run: dict, cfg: dict, out: Path, job: str, source: str | None) -> None
 
     with (out / ".load.lock").open("w") as lock:
         if cfg["sequential_load"]:
-            fcntl.flock(lock, fcntl.LOCK_EX)  # released on close, also if the worker dies
-        policy = load_policy(cfg)
+            with stage(job, "waiting for .load.lock (sequential_load)"):
+                fcntl.flock(lock, fcntl.LOCK_EX)  # released on close, also if the worker dies
+        with stage(job, f"loading {cfg['checkpoint']}"):
+            policy = load_policy(cfg)
         gpu = os.environ.get("CUDA_VISIBLE_DEVICES")
         print(f"[{job}] {cfg['checkpoint']} on {policy.device} (GPU {gpu}), {run}", flush=True)
-        apply_method(policy, run, cfg)
+        with stage(job, f"quantizing ({run.get('method', 'none')})"):
+            apply_method(policy, run, cfg)
 
     path = out / f"{job}.jsonl"
-    log = [{"run": run, "fingerprint": fingerprint(policy, cfg["benchmark"])}]
+    with stage(job, "fingerprint"):
+        log = [{"run": run, "fingerprint": fingerprint(policy, cfg["benchmark"])}]
     ir = out / job / "openvino"
     if run.get("export_ir") and not (ir / "manifest.json").exists():
         try:  # before the runners patch the model
-            policy.export(ir, backend="openvino")
+            with stage(job, "OpenVINO export"):
+                policy.export(ir, backend="openvino")
             log.append({"export": "ok"})
         except Exception as exc:  # best effort: not every method converts yet
             log.append({"export": f"{type(exc).__name__}: {exc}"})
@@ -192,6 +214,7 @@ def serve(run: dict, cfg: dict, out: Path, job: str, source: str | None) -> None
         f.writelines(json.dumps(x) + "\n" for x in log)
 
     run_cases = bench.runner(policy, cfg, out, job, source)
+    print(f"{time.strftime('%H:%M:%S')} [{job}] ready for cases", flush=True)
     for line in sys.stdin:
         for case, result in run_cases(json.loads(line)):
             rec = {"case": case} | result

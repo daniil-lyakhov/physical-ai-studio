@@ -119,6 +119,7 @@ class BucketSort(FrameSet):
 
         path = self.CACHE / f"bucket_sort_{self.tag(n)}.npz"
         if not path.exists():
+            print(f"[calibration] bucket_sort: streaming {n} frames into {path}", flush=True)
             self.CACHE.mkdir(parents=True, exist_ok=True)
             tmp = path.with_name(f"{path.stem}.{os.getpid()}.tmp.npz")
             np.savez(tmp, **self.decode(n))
@@ -157,10 +158,12 @@ class BucketSort(FrameSet):
             assert (r["episode_index"], r["frame_index"]) == (e["episode_index"], i), (r, e["episode_index"], i)
             state.append(r["observation.state"])
 
-        fs = HfFileSystem()
+        fs, done = HfFileSystem(), iter(range(1, 2 * n + 1))
 
         def image(job: tuple[dict, int, str]) -> np.ndarray:
             e, i, cam = job
+            if (k := next(done)) % 64 == 0 or k == 2 * n:
+                print(f"[calibration] bucket_sort: {k}/{2 * n} images", flush=True)
             k = f"videos/observation.images.{cam}"
             p = info["video_path"].format(
                 video_key=f"observation.images.{cam}", chunk_index=e[f"{k}/chunk_index"], file_index=e[f"{k}/file_index"]
@@ -201,4 +204,5 @@ def tag(n: int | None = None, name: str | None = None) -> str:
 def frames(n: int | None = None, name: str | None = None) -> list[Observation]:
     """``n`` (default: the set's N) calibration Observations of set ``name`` (default: the active one)."""
     s = SETS[name] if name else _active
+    print(f"[calibration] {type(s).__name__}: {n or s.N} frames, tag {s.tag(n or s.N)}", flush=True)
     return s.frames(n or s.N)
