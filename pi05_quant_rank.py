@@ -175,13 +175,18 @@ def stage(job: str, what: str):
 
 def serve(run: dict, cfg: dict, out: Path, job: str, source: str | None) -> None:
     """Worker: load and quantize once, then evaluate the case batches read from stdin (a JSON list per line)."""
-    import ctypes
-    import signal
+    import threading
 
-    # PR_SET_PDEATHSIG: die with the sweep; an orphan would keep its GPU and .load.lock while it loads/quantizes
-    ctypes.CDLL(None).prctl(1, signal.SIGTERM)
-    if os.getppid() == 1:
-        sys.exit("sweep process already gone")
+    # Die with the sweep: an orphan would keep its GPU and .load.lock while it loads/quantizes.
+    # Not PR_SET_PDEATHSIG: that fires when the parent *thread* exits, i.e. at the end of every GpuPool.run round.
+    parent = os.getppid()
+
+    def watch_parent() -> None:
+        while os.getppid() == parent:
+            time.sleep(5)
+        os._exit(1)
+
+    threading.Thread(target=watch_parent, daemon=True).start()
     reply = os.fdopen(os.dup(1), "w", buffering=1)
     os.dup2(2, 1)  # every print (also the methods') goes to the log; the original stdout is the reply channel
     bench = benchmark_module(cfg["benchmark"])
