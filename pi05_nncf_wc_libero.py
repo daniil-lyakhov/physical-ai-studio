@@ -115,7 +115,7 @@ def quantize(policy: Pi05, mode: str = CompressWeightsMode.INT8_ASYM.value, alig
             group_size_fallback_mode=GroupSizeFallbackMode(kwargs.pop("group_size_fallback_mode"))
         )
     # INT8 only needs one sample to trace the model.
-    frames = calibration.frames(calibration.N if mode in {CompressWeightsMode.INT4_ASYM, CompressWeightsMode.INT4_SYM} else 1)
+    frames = calibration.frames() if mode in {CompressWeightsMode.INT4_ASYM, CompressWeightsMode.INT4_SYM} else calibration.frames(1)
     calib = [policy._preprocessor(f.to(policy.device).to_dict()) for f in frames]  # noqa: SLF001
     print(f"[nncf] mode={mode.value} aligned={aligned} {kwargs} on {len(calib)} calib frames", flush=True)
     model = policy.model

@@ -169,12 +169,12 @@ def check_omega_qvla(policy, run: dict) -> dict:
 def audit(toml: str, name: str) -> None:
     import torch
 
-    from pi05_quant_rank import DEFAULTS, apply_method, load_policy, probe_actions
+    from pi05_quant_rank import apply_method, load_config, load_policy, probe_actions
 
-    cfg = DEFAULTS | tomllib.loads(Path(toml).read_text())
+    cfg = load_config(toml)
     run = next(r for r in cfg["run"] if r["name"] == name)
     policy = load_policy(cfg)
-    fp = probe_actions(policy).float()
+    fp = probe_actions(policy, cfg["benchmark"]).float()
     apply_method(policy, run, cfg)
     mods = globals()[f"check_{run['method']}"](policy, run)
 

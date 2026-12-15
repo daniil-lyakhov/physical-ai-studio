@@ -1,12 +1,11 @@
 # Copyright (C) 2026 Intel Corporation
 # SPDX-License-Identifier: Apache-2.0
 
-"""Calibration frames shared by the pi05_*_libero quantization methods (LIBERO and LIBERO-MAX sweeps alike).
+"""Calibration frames for the pi05_*_libero quantization methods: one ``FrameSet`` class per benchmark's dataset.
 
-QVLA's recipe: one random frame from each of ``n`` distinct LeRobot LIBERO training trajectories, balanced across
-the four suites (Pi0.5 LIBERO is one model for all of them; libero_10 alone has 379 trajectories). Deterministic in
-every process, and ``frames(k)`` is a prefix-balanced subset of ``frames(n)`` for k < n. The first call downloads the
-picked episodes into the HF cache (~20 MB each, ~12 GB for 512).
+QVLA's recipe: one random frame from each of ``n`` distinct LeRobot training trajectories. Every set is deterministic in
+every process, and ``frames(k)`` is a prefix of ``frames(n)`` for k < n, balanced across the set's groups.
+The methods call ``tag()`` / ``frames()`` on the active set; pi05_quant_rank.apply_method picks it with ``use(name)``.
 """
 
 from __future__ import annotations
@@ -14,6 +13,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import os
 import random
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
@@ -24,57 +24,181 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from physicalai.data import Observation
 
-# v2.1 has one parquet per episode; v3.0 holds the same frames but its meta/episodes file offsets are stale.
-REPO, REVISION = "HuggingFaceVLA/libero", "v2.1"
-N, SEED = 512, 42
-SUITE_TASKS = {  # dataset task_index ranges, checked against libero.libero.benchmark task.language
-    "libero_spatial": range(30, 40),
-    "libero_object": range(20, 30),
-    "libero_goal": range(10, 20),
-    "libero_10": range(10),
-}
+
+class FrameSet:
+    """``n`` single-frame Observations from ``n`` distinct episodes of a LeRobot dataset."""
+
+    N, SEED = 512, 42
+
+    def tag(self, n: int) -> str:
+        """Short id of ``frames(n)``, for cache names and sweep identity."""
+        raise NotImplementedError
+
+    def frames(self, n: int) -> list[Observation]:
+        raise NotImplementedError
+
+    def pick(self, groups: dict[str, list], n: int) -> list:
+        """``n`` items balanced across ``groups``: each group shuffled, then interleaved, so any prefix stays balanced."""
+        picked = []
+        for i, (name, pool) in enumerate(groups.items()):
+            pool = list(pool)
+            random.Random(f"{self.SEED}-{name}").shuffle(pool)
+            picked.append(pool[: n // len(groups) + (i < n % len(groups))])
+        picked = [x for x in chain.from_iterable(zip_longest(*picked)) if x is not None]
+        assert len(picked) == n, f"only {len(picked)} episodes for n={n}"
+        return picked
+
+    @staticmethod
+    def observation(images: dict, state, task: str) -> Observation:
+        """uint8 HWC images -> the gyms' (and real2sim_server's) layout: float [1, 3, H, W] in [0, 1]."""
+        import torch
+
+        from physicalai.data import Observation
+
+        images = {cam: torch.from_numpy(img).permute(2, 0, 1)[None].float() / 255.0 for cam, img in images.items()}
+        return Observation(images=images, state=torch.tensor(state)[None], task=[task])
 
 
-def tag(n: int = N) -> str:
-    """Short id of ``frames(n)``, for cache names and sweep identity."""
-    return hashlib.md5(repr((REPO, REVISION, n, SEED, SUITE_TASKS)).encode()).hexdigest()[:8]  # noqa: S324
+class Libero(FrameSet):
+    """``HuggingFaceVLA/libero``, balanced across the four suites (Pi0.5 LIBERO is one model for all of them; libero_10
+    alone has 379 trajectories). The first call downloads the picked episodes into the HF cache (~12 GB for 512)."""
+
+    # v2.1 has one parquet per episode; v3.0 holds the same frames but its meta/episodes file offsets are stale.
+    REPO, REVISION = "HuggingFaceVLA/libero", "v2.1"
+    SUITE_TASKS = {  # dataset task_index ranges, checked against libero.libero.benchmark task.language
+        "libero_spatial": range(30, 40),
+        "libero_object": range(20, 30),
+        "libero_goal": range(10, 20),
+        "libero_10": range(10),
+    }
+
+    def tag(self, n: int) -> str:
+        return hashlib.md5(repr((self.REPO, self.REVISION, n, self.SEED, self.SUITE_TASKS)).encode()).hexdigest()[:8]  # noqa: S324
+
+    def frames(self, n: int) -> list[Observation]:
+        import numpy as np
+        import pyarrow.parquet as pq
+        from huggingface_hub import hf_hub_download
+        from PIL import Image
+
+        get = partial(hf_hub_download, self.REPO, repo_type="dataset", revision=self.REVISION)
+        info = json.loads(Path(get("meta/info.json")).read_text())
+        tasks = map(json.loads, Path(get("meta/tasks.jsonl")).read_text().splitlines())
+        task_index = {t["task"]: t["task_index"] for t in tasks}
+        episodes = [json.loads(line) for line in Path(get("meta/episodes.jsonl")).read_text().splitlines()]
+        groups = {s: [e for e in episodes if task_index[e["tasks"][0]] in ts] for s, ts in self.SUITE_TASKS.items()}
+
+        def load(e: dict) -> Observation:
+            ep = e["episode_index"]
+            path = get(info["data_path"].format(episode_chunk=ep // info["chunks_size"], episode_index=ep))
+            row = pq.read_table(path).slice(random.Random(f"{self.SEED}-{ep}").randrange(e["length"]), 1).to_pylist()[0]
+            images = {
+                cam: np.array(Image.open(io.BytesIO(row[f"observation.images.{cam}"]["bytes"])))
+                for cam in ("image", "image2")
+            }
+            return self.observation(images, row["observation.state"], e["tasks"][0])
+
+        with ThreadPoolExecutor(16) as ex:
+            return list(ex.map(load, self.pick(groups, n)))
 
 
-def frames(n: int = N) -> list[Observation]:
-    """``n`` single-frame Observations (LiberoGym layout), suites interleaved so any prefix stays balanced."""
-    import numpy as np
-    import pyarrow.parquet as pq
-    import torch
-    from huggingface_hub import hf_hub_download
-    from PIL import Image
+class BucketSort(FrameSet):
+    """``iMaxxgx/bucket-sort-mix-s26b``: the real2sim SPS model's training mix (sim, real and DAgger episodes; the eval
+    seeds and held-out lights were never recorded into it). Frames are streamed from the AV1 videos with HTTP range
+    reads (~4 s each, no 34 GB download); the decoded set is cached in ``CACHE`` for every later call."""
 
-    from physicalai.data import Observation
+    REPO, REVISION = "iMaxxgx/bucket-sort-mix-s26b", "a5cac3cfb4298a29898b79291872285124f56796"
+    CAMERAS = ("overview", "gripper")
+    CACHE = Path.home() / ".cache" / "pi05_calibration"
 
-    get = partial(hf_hub_download, REPO, repo_type="dataset", revision=REVISION)
-    info = json.loads(Path(get("meta/info.json")).read_text())
-    task_index = {t["task"]: t["task_index"] for t in map(json.loads, Path(get("meta/tasks.jsonl")).read_text().splitlines())}
-    episodes = [json.loads(line) for line in Path(get("meta/episodes.jsonl")).read_text().splitlines()]
+    def tag(self, n: int) -> str:
+        return hashlib.md5(repr((self.REPO, self.REVISION, n, self.SEED)).encode()).hexdigest()[:8]  # noqa: S324
 
-    picked = []
-    for i, (suite, tasks) in enumerate(SUITE_TASKS.items()):
-        pool = [e for e in episodes if task_index[e["tasks"][0]] in tasks]
-        random.Random(f"{SEED}-{suite}").shuffle(pool)
-        picked.append(pool[: n // len(SUITE_TASKS) + (i < n % len(SUITE_TASKS))])
-    picked = [e for e in chain.from_iterable(zip_longest(*picked)) if e]
-    assert len(picked) == n, f"only {len(picked)} trajectories for n={n}"
+    def frames(self, n: int) -> list[Observation]:
+        import numpy as np
 
-    def load(e: dict) -> Observation:
-        ep = e["episode_index"]
-        path = get(info["data_path"].format(episode_chunk=ep // info["chunks_size"], episode_index=ep))
-        row = pq.read_table(path).slice(random.Random(f"{SEED}-{ep}").randrange(e["length"]), 1).to_pylist()[0]
-        images = {
-            cam: torch.from_numpy(np.array(Image.open(io.BytesIO(row[f"observation.images.{cam}"]["bytes"]))))
-            .permute(2, 0, 1)[None]
-            .float()
-            / 255.0
-            for cam in ("image", "image2")
-        }
-        return Observation(images=images, state=torch.tensor(row["observation.state"])[None], task=[e["tasks"][0]])
+        path = self.CACHE / f"bucket_sort_{self.tag(n)}.npz"
+        if not path.exists():
+            self.CACHE.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_name(f"{path.stem}.{os.getpid()}.tmp.npz")
+            np.savez(tmp, **self.decode(n))
+            tmp.replace(path)  # atomic: workers may race
+        with np.load(path) as z:
+            a = {k: z[k] for k in z.files}
+        return [self.observation({c: a[c][i] for c in self.CAMERAS}, a["state"][i], str(a["task"][i])) for i in range(n)]
 
-    with ThreadPoolExecutor(16) as ex:
-        return list(ex.map(load, picked))
+    def decode(self, n: int) -> dict:
+        """The picked frames as arrays: one per camera [n, H, W, 3] uint8, ``state`` [n, 7], ``task`` [n]."""
+        import av
+        import numpy as np
+        import pyarrow as pa
+        import pyarrow.compute as pc
+        import pyarrow.parquet as pq
+        from huggingface_hub import HfFileSystem, hf_hub_download
+
+        get = partial(hf_hub_download, self.REPO, repo_type="dataset", revision=self.REVISION)
+        info = json.loads(Path(get("meta/info.json")).read_text())
+        vk = [f"videos/observation.images.{c}/{k}" for c in self.CAMERAS for k in ("chunk_index", "file_index", "from_timestamp")]
+        cols = ["episode_index", "tasks", "length", "data/chunk_index", "data/file_index", "dataset_from_index", *vk]
+        episodes = pq.read_table(get("meta/episodes/chunk-000/file-000.parquet"), columns=cols).to_pylist()
+        assert len(episodes) == info["total_episodes"], "meta/episodes spans several files"
+        picked = self.pick({"all": episodes}, n)
+        frame = [random.Random(f"{self.SEED}-{e['episode_index']}").randrange(e["length"]) for e in picked]
+
+        rows = {}  # global frame index -> data row, from the (few, ~100 MB) data files the picks are in
+        want = pa.array([e["dataset_from_index"] + i for e, i in zip(picked, frame, strict=True)])
+        for c, f in sorted({(e["data/chunk_index"], e["data/file_index"]) for e in picked}):
+            cols = ["index", "episode_index", "frame_index", "observation.state"]
+            table = pq.read_table(get(info["data_path"].format(chunk_index=c, file_index=f)), columns=cols)
+            rows |= {r["index"]: r for r in table.filter(pc.is_in(table["index"], want)).to_pylist()}
+        state = []
+        for e, i in zip(picked, frame, strict=True):
+            r = rows[e["dataset_from_index"] + i]
+            assert (r["episode_index"], r["frame_index"]) == (e["episode_index"], i), (r, e["episode_index"], i)
+            state.append(r["observation.state"])
+
+        fs = HfFileSystem()
+
+        def image(job: tuple[dict, int, str]) -> np.ndarray:
+            e, i, cam = job
+            k = f"videos/observation.images.{cam}"
+            p = info["video_path"].format(
+                video_key=f"observation.images.{cam}", chunk_index=e[f"{k}/chunk_index"], file_index=e[f"{k}/file_index"]
+            )
+            ts = e[f"{k}/from_timestamp"] + i / info["fps"]
+            with fs.open(f"datasets/{self.REPO}@{self.REVISION}/{p}", "rb", block_size=2**20) as fh, av.open(fh) as c:
+                s = c.streams.video[0]
+                c.seek(int(ts / s.time_base), stream=s, backward=True)
+                for fr in c.decode(s):
+                    if fr.time >= ts - 0.5 / info["fps"]:
+                        return fr.to_ndarray(format="rgb24")
+            msg = f"no frame at {ts} s in {p}"
+            raise ValueError(msg)
+
+        jobs = [(e, i, cam) for cam in self.CAMERAS for e, i in zip(picked, frame, strict=True)]
+        with ThreadPoolExecutor(16) as ex:
+            images = list(ex.map(image, jobs))
+        arrays = {cam: np.stack(images[k * n : (k + 1) * n]) for k, cam in enumerate(self.CAMERAS)}
+        return arrays | {"state": np.asarray(state, np.float32), "task": np.array([e["tasks"][0] for e in picked])}
+
+
+SETS = {"libero": Libero(), "bucket_sort": BucketSort()}
+_active = SETS["libero"]
+
+
+def use(name: str) -> None:
+    """Make ``SETS[name]`` the set ``tag()`` and ``frames()`` default to (pi05_quant_rank.apply_method calls it)."""
+    global _active  # noqa: PLW0603
+    _active = SETS[name]
+
+
+def tag(n: int | None = None, name: str | None = None) -> str:
+    """Short id of ``frames(n, name)``, for cache names and sweep identity."""
+    s = SETS[name] if name else _active
+    return s.tag(n or s.N)
+
+
+def frames(n: int | None = None, name: str | None = None) -> list[Observation]:
+    """``n`` (default: the set's N) calibration Observations of set ``name`` (default: the active one)."""
+    s = SETS[name] if name else _active
+    return s.frames(n or s.N)
