@@ -356,7 +356,11 @@ class Pi05(PeftPolicyMixin, SnapFlowPolicyMixin, RTCPolicyMixin, ExportablePolic
                     msg = f"  - {k}"
                     logger.warning(msg)
 
-            # Apply dtype/precision
+            # Apply dtype/precision. assign=True keeps the checkpoint dtypes; heads outside
+            # paligemma_with_expert must be fp32 (as in lerobot) even for all-bf16 checkpoints.
+            for name, param in self.model.named_parameters():
+                if not name.startswith("paligemma_with_expert."):
+                    param.data = param.data.float()
             self.model.paligemma_with_expert.to_bfloat16_for_selected_params(self.config.dtype)
             self.model.paligemma_with_expert._set_requires_grad()  # noqa: SLF001
 

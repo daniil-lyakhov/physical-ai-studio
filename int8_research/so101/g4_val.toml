@@ -1,0 +1,47 @@
+# G4 on SO-101 Bench val (135 trials, 15 task-family x object-split cells): INT8 weights + INT8 activations. Same runs as ../g4_w8a8.toml.
+# Calibration: 512 frames of the checkpoint's training set (calibration.SO101, streamed once, then cached).
+# Setup: so101_bench_plan.md step 0 (~/IsaacLab). Shares out_dir with g2_val.toml: fp is played once.
+# Run from the repo root: env/bin/python pi05_quant_rank.py int8_research/so101/g4_val.toml
+benchmark = "so101"
+checkpoint = "5hadytru/so101_bench_pi05"
+tasks = "tasks/val_set.jsonl"
+layouts = "tasks/layouts/val_set_layouts.jsonl"
+num_episodes = 135       # all of them
+round_size = 20
+seed = 42
+alpha = 0.05
+out_dir = "int8_research/so101/runs_val"
+gpus = [0, 1, 2, 3]      # 5 runs: one resident worker per GPU, the extra one waits for a free GPU
+sims_per_gpu = 2
+so101_root = "so101_bench"
+isaaclab_sh = "~/IsaacLab/isaaclab.sh"
+save_video = "none"
+sequential_load = true
+
+[[run]]
+name = "fp"
+
+[[run]]
+name = "g4_quantvla_w8a8"
+method = "quantvla"
+weight_bits = 8
+act_bits = 8
+block_size = 64
+aligned = true
+
+[[run]]
+name = "g4_omega_w8a8"
+method = "omega_qvla"
+w_bits = 8
+a_bits = 8
+block = 64
+
+[[run]]
+name = "g4_nncf_w8a8_sq"
+method = "nncf_ptq"
+scope = "aligned"
+
+[[run]]
+name = "g4_nncf_w8a8_sq_vlm"
+method = "nncf_ptq"
+scope = "vlm"
