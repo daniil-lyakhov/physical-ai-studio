@@ -136,6 +136,11 @@ for title, judge in judges:
         rows[s.name] |= {"judged cases": s.cases, "wins": s.wins, "all pairs decided": s.retired}
     for line in judge.grouped_claims() or ["none"]:
         print(f"  {line}")
+    print("\nTiers (every run beats every run of a lower tier):")
+    for t, tier in enumerate(judge.tiers(), 1):
+        print(f"  {t}: {', '.join(tier)}")
+        for n in tier:
+            rows[n]["tier"] = t
     if not judge.claims:
         continue
     print("\nAt decision: row wins/losses up to where the judge's evidence peaked (p there); blank: undecided\n")

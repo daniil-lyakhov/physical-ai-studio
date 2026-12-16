@@ -9,6 +9,7 @@
         judge.update(results)        # results[run][case] = 1 success | 0 failure | None errored
     judge.claims                     # {("fp", "int4"), ...}: first beats second
     judge.standings()                # table rows, best first
+    judge.tiers()                    # [["fp"], ["int8", "int4"]]: each run claimed better than every run of lower tiers
     judge.report()                   # prints why it stopped, the table and the claims
 
 Rules, independent of the statistics:
@@ -126,6 +127,24 @@ class Judge:
         print(f"\n{self.criterion()}; unlisted pairs are undecided:")
         for line in self.grouped_claims() or ["none"]:
             print(f"  {line}")
+        print("\nTiers (every run beats every run of a lower tier):")
+        for i, tier in enumerate(self.tiers(), 1):
+            print(f"  {i}: {', '.join(tier)}")
+
+    def tiers(self) -> list[list[str]]:
+        """Finest split of the runs into tiers, best first, such that every run of a tier has a claim over every
+        run of every lower tier. Runs within a tier are in standings order. One tier if no such split exists.
+
+        Such splits are nested (two crossing cuts would need a > b and b > a), and a run above a cut has more wins
+        than any run below it, so the cuts are prefixes of the standings: check each one.
+        """
+        names = [s.name for s in self.standings()]
+        out, start = [], 0
+        for k in range(1, len(names) + 1):
+            if k == len(names) or all((a, b) in self.claims for a in names[start:k] for b in names[k:]):
+                out.append(names[start:k])
+                start = k
+        return out
 
     def grouped_claims(self) -> list[str]:
         """Claims as few lines like ``a > [b, c]`` / ``d < [a, b]``; a pair may appear twice.

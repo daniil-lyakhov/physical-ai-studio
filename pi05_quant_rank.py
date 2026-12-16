@@ -444,7 +444,8 @@ def main() -> None:
             for retired_job in judge.update(sweep.outcomes()):
                 pool.close(jobs[retired_job])
                 print(f"[{retired_job}] all pairs decided after {len(judge.cases[retired_job])} cases, retired", flush=True)
-            print(f"round {judge.upto}/{len(keys)}: {len(judge.claims)} claims, active {sorted(judge.active)}", flush=True)
+            tiers = " > ".join("[" + ", ".join(t) + "]" for t in judge.tiers())
+            print(f"round {judge.upto}/{len(keys)}: {len(judge.claims)} claims, tiers {tiers}, active {sorted(judge.active)}", flush=True)
 
     judge.update(sweep.outcomes())
     extra = bench.report_extra(sweep.records(), judge.cases)
