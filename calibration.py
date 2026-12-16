@@ -116,6 +116,11 @@ class BucketSort(FrameSet):
     def tag(self, n: int) -> str:
         return hashlib.md5(repr((self.REPO, self.REVISION, n, self.SEED)).encode()).hexdigest()[:8]  # noqa: S324
 
+    @staticmethod
+    def groups(episodes: list[dict]) -> dict[str, list[dict]]:
+        """Groups ``pick`` balances across."""
+        return {"all": episodes}
+
     def frames(self, n: int) -> list[Observation]:
         import numpy as np
 
@@ -147,7 +152,7 @@ class BucketSort(FrameSet):
         cols = ["episode_index", "tasks", "length", "data/chunk_index", "data/file_index", "dataset_from_index", *vk]
         episodes = pq.read_table(get("meta/episodes/chunk-000/file-000.parquet"), columns=cols).to_pylist()
         assert len(episodes) == info["total_episodes"], "meta/episodes spans several files"
-        picked = self.pick({"all": episodes}, n)
+        picked = self.pick(self.groups(episodes), n)
         frame = [random.Random(f"{self.SEED}-{e['episode_index']}").randrange(e["length"]) for e in picked]
 
         rows = {}  # global frame index -> data row, from the (few, ~100 MB) data files the picks are in
@@ -199,7 +204,23 @@ class SO101(BucketSort):
     CAMERAS = ("overhead", "wrist", "overhead_init", "wrist_init")
 
 
-SETS = {"libero": Libero(), "bucket_sort": BucketSort(), "so101": SO101()}
+class RoboCasa(BucketSort):
+    """``lerobot/robocasa_target_human_unified`` (h264): the 50 target tasks ``lerobot/pi05_robocasa`` was trained on,
+    balanced across tasks (~10 frames each for 512). Its prompts are class names (``CloseFridge``), not ``ep_meta["lang"]``."""
+
+    NAME = "robocasa"
+    REPO, REVISION = "lerobot/robocasa_target_human_unified", "a1c7cba1a128f5dd8d3084012ba366d10ce174d9"
+    CAMERAS = ("robot0_agentview_left", "robot0_eye_in_hand", "robot0_agentview_right")  # the checkpoint's order
+
+    @staticmethod
+    def groups(episodes: list[dict]) -> dict[str, list[dict]]:
+        out = {}
+        for e in episodes:
+            out.setdefault(e["tasks"][0], []).append(e)
+        return out
+
+
+SETS = {"libero": Libero(), "bucket_sort": BucketSort(), "so101": SO101(), "robocasa": RoboCasa()}
 _active = SETS["libero"]
 
 

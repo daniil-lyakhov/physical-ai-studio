@@ -59,7 +59,8 @@ def feed_noise(policy, bench, seed: int, log: dict) -> None:
     from physicalai.data.constants import NOISE
 
     c = policy.config
-    shape = (math.ceil(bench.max_steps / c.n_action_steps), 1, c.chunk_size, c.max_action_dim)
+    steps = bench.max_steps or max(g.get_max_episode_steps() for g in bench.gyms)  # RoboCasa: per-task horizons
+    shape = (math.ceil(steps / c.n_action_steps), 1, c.chunk_size, c.max_action_dim)
 
     cur = {}
     for i, gym in enumerate(bench.gyms):
@@ -85,10 +86,20 @@ def feed_noise(policy, bench, seed: int, log: dict) -> None:
 
 def runner(policy, cfg: dict, out: Path, job: str, source: str | None):
     """``run(cases)`` -> (case, record): per case the rollout ``LiberoBenchmark.evaluate`` does for that episode."""
-    from physicalai.benchmark.gyms import LiberoBenchmark, VideoRecorder
-    from physicalai.eval.rollout import rollout
+    from physicalai.benchmark.gyms import LiberoBenchmark
 
     bench = LiberoBenchmark(task_suite=cfg["task_suite"], num_episodes=cfg["num_episodes"], seed=cfg["seed"])
+    return play(policy, bench, cfg, out, job)
+
+
+def play(policy, bench, cfg: dict, out: Path, job: str):
+    """``run(cases)`` -> (case, record): case ``"task/ep"`` is episode ``ep`` of ``bench.gyms[task]``.
+
+    ``bench``: anything with ``gyms``, ``max_steps`` (None: each gym's own) and ``frame_key``, e.g. a Benchmark.
+    """
+    from physicalai.benchmark.gyms import VideoRecorder
+    from physicalai.eval.rollout import rollout
+
     chunk_log = {}
     feed_noise(policy, bench, cfg["seed"], chunk_log)
     mode = cfg["save_video"]

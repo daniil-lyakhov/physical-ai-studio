@@ -30,7 +30,7 @@ not from luck. The table warns if a run did not reproduce the same quantized mod
 
 ``benchmark`` picks the module ``rank_<benchmark>.py`` that defines what a case is and how it is played:
 ``libero`` (default), ``libero_max`` (LIBERO-MAX, ranked on the Dynamic arm), ``real2sim`` (the real2sim kit's
-MuJoCo bucket-sort eval), ``so101`` (SO-101 Bench, Isaac Lab). Each module defines:
+MuJoCo bucket-sort eval), ``so101`` (SO-101 Bench, Isaac Lab), ``robocasa`` (RoboCasa365, own venv). Each module defines:
 
 - ``DEFAULTS``: its config keys. ``PROBE``: (cameras, state dim, task) of the fingerprint probe.
   ``CALIBRATION``: the calibration.SETS frame set the methods calibrate on. ``SHUFFLE``: shuffle new cases.
@@ -63,7 +63,7 @@ import calibration
 from judge import Judge
 
 DEFAULTS = {
-    "benchmark": "libero",  # rank_<benchmark>.py: libero | libero_max | real2sim | so101; its DEFAULTS add its own keys
+    "benchmark": "libero",  # rank_<benchmark>.py: libero | libero_max | real2sim | so101 | robocasa; its DEFAULTS add its own keys
     "round_size": 20,  # cases per round; ranking and retiring happen between rounds
     "seed": 42,
     "alpha": 0.1,

@@ -16,6 +16,13 @@ import calibration
 def test_libero_tag_unchanged():
     # The tag in existing order.json files and method cache names (qvla_gates_*_1b8584b6.json): must not change.
     assert calibration.tag() == calibration.tag(name="libero") == "1b8584b6"
+    assert calibration.tag(name="bucket_sort") == "ad840f30"  # real2sim sweeps' identity
+
+
+def test_robocasa_groups_by_task():
+    eps = [{"tasks": [t], "i": i} for i, t in enumerate("ABAB")]
+    assert calibration.RoboCasa.groups(eps) == {"A": [eps[0], eps[2]], "B": [eps[1], eps[3]]}
+    assert calibration.BucketSort.groups(eps) == {"all": eps}
 
 
 def test_use_switches_active_set():
