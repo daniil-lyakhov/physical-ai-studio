@@ -24,21 +24,45 @@ import sys
 import threading
 import time
 import traceback
+from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 CAMERAS = ("overview", "gripper")
 
 
-def serve(policy, port: int = 0, info: dict | None = None) -> tuple[ThreadingHTTPServer, str]:
-    """Serve ``policy`` on 127.0.0.1:``port`` (0: a free port) in a daemon thread; returns (server, url).
-
-    Patches ``policy.model.predict_action_chunk`` to take the request-seeded noise; call ``server.shutdown()`` when done.
-    """
+def image(b64: str):
+    """Base64 JPEG/PNG -> float [1, 3, H, W] RGB in [0, 1]."""
     import cv2
     import numpy as np
     import torch
 
+    bgr = cv2.imdecode(np.frombuffer(base64.b64decode(b64), np.uint8), cv2.IMREAD_COLOR)
+    return torch.from_numpy(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)).permute(2, 0, 1)[None].float() / 255.0
+
+
+def parse(req: dict):
+    """real2sim request (``{overview, gripper, state, task}``) -> Observation."""
+    import torch
+
     from physicalai.data import Observation
+
+    return Observation(
+        images={cam: image(req[cam]) for cam in CAMERAS},  # by name: a camera swap fails silently
+        state=torch.tensor(req["state"], dtype=torch.float32)[None],
+        task=[req["task"]],
+    )
+
+
+def serve(
+    policy, port: int = 0, info: dict | None = None, parse: Callable = parse
+) -> tuple[ThreadingHTTPServer, str]:
+    """Serve ``policy`` on 127.0.0.1:``port`` (0: a free port) in a daemon thread; returns (server, url).
+
+    ``parse(request dict) -> Observation`` is the benchmark's request format (any path, POST); GET returns ``info``.
+    Patches ``policy.model.predict_action_chunk`` to take the request-seeded noise; call ``server.shutdown()`` when done.
+    """
+    import torch
+
     from physicalai.data.constants import NOISE
 
     c, lock, noise = policy.config, threading.Lock(), {}
@@ -46,17 +70,11 @@ def serve(policy, port: int = 0, info: dict | None = None) -> tuple[ThreadingHTT
     policy.model.predict_action_chunk = lambda batch: predict({**batch, NOISE: noise["x"]})
     info = {"policy": "pi05-studio", "cameras": CAMERAS, "device": str(policy.device)} | (info or {})
 
-    def image(b64: str) -> torch.Tensor:
-        bgr = cv2.imdecode(np.frombuffer(base64.b64decode(b64), np.uint8), cv2.IMREAD_COLOR)
-        return torch.from_numpy(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)).permute(2, 0, 1)[None].float() / 255.0
-
     def chunk(body: bytes) -> tuple[list, float]:
         req = json.loads(body)
-        obs = Observation(
-            images={cam: image(req[cam]) for cam in CAMERAS},  # by name: a camera swap fails silently
-            state=torch.tensor(req["state"], dtype=torch.float32)[None],
-            task=[req["task"]],
-        )
+        obs = parse(req)
+        if "episode" in req:  # SO-101: an episode counter of the eval process, not part of the observation
+            body = json.dumps(req | {"episode": None}).encode()
         gen = torch.Generator().manual_seed(int.from_bytes(hashlib.sha256(body).digest()[:8], "little"))
         x = torch.randn((1, c.chunk_size, c.max_action_dim), generator=gen)
         with lock:

@@ -108,6 +108,7 @@ class BucketSort(FrameSet):
     seeds and held-out lights were never recorded into it). Frames are streamed from the AV1 videos with HTTP range
     reads (~4 s each, no 34 GB download); the decoded set is cached in ``CACHE`` for every later call."""
 
+    NAME = "bucket_sort"
     REPO, REVISION = "iMaxxgx/bucket-sort-mix-s26b", "a5cac3cfb4298a29898b79291872285124f56796"
     CAMERAS = ("overview", "gripper")
     CACHE = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "pi05_calibration"
@@ -118,12 +119,12 @@ class BucketSort(FrameSet):
     def frames(self, n: int) -> list[Observation]:
         import numpy as np
 
-        path = self.CACHE / f"bucket_sort_{self.tag(n)}.npz"
+        path = self.CACHE / f"{self.NAME}_{self.tag(n)}.npz"
         self.CACHE.mkdir(parents=True, exist_ok=True)
         with path.with_suffix(".lock").open("w") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)  # one worker streams, the others wait and read its cache (HF rate limits)
             if not path.exists():
-                print(f"[calibration] bucket_sort: streaming {n} frames into {path}", flush=True)
+                print(f"[calibration] {self.NAME}: streaming {n} frames into {path}", flush=True)
                 tmp = path.with_name(f"{path.stem}.{os.getpid()}.tmp.npz")
                 np.savez(tmp, **self.decode(n))
                 tmp.replace(path)
@@ -132,7 +133,7 @@ class BucketSort(FrameSet):
         return [self.observation({c: a[c][i] for c in self.CAMERAS}, a["state"][i], str(a["task"][i])) for i in range(n)]
 
     def decode(self, n: int) -> dict:
-        """The picked frames as arrays: one per camera [n, H, W, 3] uint8, ``state`` [n, 7], ``task`` [n]."""
+        """The picked frames as arrays: one per camera [n, H, W, 3] uint8, ``state`` [n, D], ``task`` [n]."""
         import av
         import numpy as np
         import pyarrow as pa
@@ -161,12 +162,13 @@ class BucketSort(FrameSet):
             assert (r["episode_index"], r["frame_index"]) == (e["episode_index"], i), (r, e["episode_index"], i)
             state.append(r["observation.state"])
 
-        fs, done = HfFileSystem(), iter(range(1, 2 * n + 1))
+        total = len(self.CAMERAS) * n
+        fs, done = HfFileSystem(), iter(range(1, total + 1))
 
         def image(job: tuple[dict, int, str]) -> np.ndarray:
             e, i, cam = job
-            if (k := next(done)) % 64 == 0 or k == 2 * n:
-                print(f"[calibration] bucket_sort: {k}/{2 * n} images", flush=True)
+            if (k := next(done)) % 64 == 0 or k == total:
+                print(f"[calibration] {self.NAME}: {k}/{total} images", flush=True)
             k = f"videos/observation.images.{cam}"
             p = info["video_path"].format(
                 video_key=f"observation.images.{cam}", chunk_index=e[f"{k}/chunk_index"], file_index=e[f"{k}/file_index"]
@@ -188,7 +190,16 @@ class BucketSort(FrameSet):
         return arrays | {"state": np.asarray(state, np.float32), "task": np.array([e["tasks"][0] for e in picked])}
 
 
-SETS = {"libero": Libero(), "bucket_sort": BucketSort()}
+class SO101(BucketSort):
+    """``5hadytru/so101_bench_sim_WM``: the SO-101 Bench pi05 checkpoint's training set (sim; the val-set layouts are
+    held out). Same AV1 streaming and cache as ``BucketSort``; the ``*_init`` cameras are each episode's first frame."""
+
+    NAME = "so101"
+    REPO, REVISION = "5hadytru/so101_bench_sim_WM", "0dfa3372ceb63a7db9859c939afdfac9a99d735a"
+    CAMERAS = ("overhead", "wrist", "overhead_init", "wrist_init")
+
+
+SETS = {"libero": Libero(), "bucket_sort": BucketSort(), "so101": SO101()}
 _active = SETS["libero"]
 
 
