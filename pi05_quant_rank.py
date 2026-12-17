@@ -52,6 +52,7 @@ import queue
 import random
 import subprocess
 import sys
+import threading
 import time
 import tomllib
 from collections.abc import Callable, Iterable
@@ -175,8 +176,6 @@ def stage(job: str, what: str):
 
 def serve(run: dict, cfg: dict, out: Path, job: str, source: str | None) -> None:
     """Worker: load and quantize once, then evaluate the case batches read from stdin (a JSON list per line)."""
-    import threading
-
     # Die with the sweep: an orphan would keep its GPU and .load.lock while it loads/quantizes.
     # Not PR_SET_PDEATHSIG: that fires when the parent *thread* exits, i.e. at the end of every GpuPool.run round.
     parent = os.getppid()
@@ -311,8 +310,9 @@ class GpuPool:
     ``run(task_list)`` sends every job its cases and waits until all are done. If there are more jobs than GPUs, the extra
     jobs wait until a GPU is free.
 
-    Loading and quantizing a model is slow, so a worker is kept for the next round when every active job has its own
-    GPU. Otherwise it is stopped after its cases to free the GPU, and the next round starts (and quantizes) it again.
+    Loading and quantizing a model is slow, so workers are kept between rounds. A worker is stopped only when its GPU is
+    needed: at the start of a round for a job without a worker (idle workers first, oldest first), or after its cases
+    when another job of the round still waits for a GPU.
     """
 
     def __init__(self, gpus: list[int], out: Path, env_of: Callable[[Job], dict]) -> None:
@@ -321,15 +321,21 @@ class GpuPool:
             self.free.put(g)
         self.workers: dict[Job, Worker] = {}
 
-    def run(self, task_list: dict[Job, list[str]], active_jobs: int) -> list[Job]:
+    def run(self, task_list: dict[Job, list[str]]) -> list[Job]:
         """Evaluate ``task_list``; return the jobs whose worker died."""
-        keep = active_jobs <= self.size
+        starts = sum(job not in self.workers for job in task_list)
+        idle = [job for job in self.workers if job not in task_list]
+        self.close(idle[: max(0, starts - self.free.qsize())])
+        need, lock = [max(0, starts - self.free.qsize())], threading.Lock()  # GPUs still missing for new workers
 
         def one(job: Job, cases: list[str]) -> bool:
             if job not in self.workers:
                 self.workers[job] = Worker(job.name, self.out, self.free, self.env_of(job))  # waits for a GPU
             ok = self.workers[job].evaluate(cases)
-            if not (ok and keep):
+            with lock:
+                give = need[0] > 0
+                need[0] -= give
+            if not ok or give:
                 self.close([job])
             return ok
 
@@ -437,7 +443,7 @@ def main() -> None:
             for job in active_jobs:
                 if pending := sweep.pending(job, cases):  # empty when resumed: nothing to start
                     task_list[job] = pending
-            for failed_job in pool.run(task_list, active_jobs=len(active_jobs)):
+            for failed_job in pool.run(task_list):
                 print(f"[{failed_job.name}] FAILED, see its log; {failed_job.run} is left out of the ranking", flush=True)
                 judge.drop(failed_job.run)
                 pool.close(jobs[failed_job.run])

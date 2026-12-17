@@ -75,6 +75,7 @@ def scope_ignored(model: torch.nn.Module, example: Any, regex: str, weighted_onl
     """Wrap ``model`` and ignore every op node outside ``regex``: only ops with a weight if ``weighted_only``, else all.
 
     Op node names drop ModuleList indices, so match on the traced weight node feeding each op instead.
+    On an already ``nncf.quantize``-d model the weight reaches the op through its FakeQuantize pre-hook: look past it.
     """
     model = wrap_model(model, example_input=(example,), trace_parameters=True)
     graph = model.get_graph()
@@ -82,7 +83,9 @@ def scope_ignored(model: torch.nn.Module, example: Any, regex: str, weighted_onl
     for node in graph.get_all_nodes():
         if node.metatype in (om.PTInputNoopMetatype, om.PTOutputNoopMetatype, om.PTConstNoopMetatype):
             continue
-        weights = [p.node_name for p in graph.get_previous_nodes(node) if p.node_name.endswith(".weight")]
+        prev = graph.get_previous_nodes(node)
+        prev += [q for p in prev if "pre_hook__" in p.node_name for q in graph.get_previous_nodes(p)]
+        weights = [p.node_name for p in prev if p.node_name.endswith(".weight")]
         if weights and re.match(regex, weights[0].removesuffix(".weight")):
             continue
         if weights or not weighted_only:

@@ -37,8 +37,8 @@ def row_levels(w, group: int | None = None):
     return (w[:, 1:] != w[:, :-1]).sum(1) + 1
 
 
-def check_nncf_wc(policy, run: dict) -> dict:
-    """Weights stored as uint8 (INT8 or packed INT4) with an NNCF decompressor on each."""
+def check_nncf_wc(policy, run: dict, regex: str | None = None, n_layers: int = 2 * 7 * LAYERS) -> dict:
+    """Weights stored as uint8 (INT8 or packed INT4) with an NNCF decompressor on each; scope ``regex`` (aligned)."""
     import torch
     from nncf.torch.function_hook import get_hook_storage
 
@@ -52,8 +52,8 @@ def check_nncf_wc(policy, run: dict) -> dict:
     }
     int8 = run.get("mode", "int8_asym").startswith("int8")
     kinds = ("INT8",) if int8 else ("INT4",) if "ratio" not in run else ("INT4", "INT8")
-    scope = [n for n, m in model.named_modules() if isinstance(m, torch.nn.Linear) and re.match(ALIGNED_RE, n)]
-    assert len(scope) == 2 * 7 * LAYERS, len(scope)
+    scope = [n for n, m in model.named_modules() if isinstance(m, torch.nn.Linear) and re.match(regex or ALIGNED_RE, n)]
+    assert len(scope) == n_layers, len(scope)
     for n in scope:
         assert model.get_parameter(f"{n}.weight").dtype == torch.uint8, n
         assert type(decomp[f"{n}.weight"]).__name__.startswith(kinds), (n, type(decomp[f"{n}.weight"]))
@@ -72,7 +72,11 @@ def check_nncf_ptq(policy, run: dict) -> dict:
     from pi05_quant_rank import probe_actions
 
     model = policy.model
-    mods = {n: m for n, m in get_hook_storage(model).named_modules() if n.count(".") == 2}
+    mods = {
+        n: m
+        for n, m in get_hook_storage(model).named_modules()
+        if n.count(".") == 2 and "Decompressor" not in type(m).__name__  # nncf_hybrid: the expert's WC
+    }
     w_q = {n: m for n, m in mods.items() if n.startswith("pre_hooks.") and n.endswith("__1.0")}  # linear port 1
     a_q = {n: m for n, m in mods.items() if "Quantizer" in type(m).__name__ and n not in w_q}
     sq = {n: m for n, m in mods.items() if type(m).__name__ == "SQMultiply"}
@@ -103,6 +107,15 @@ def check_nncf_ptq(policy, run: dict) -> dict:
     assert len(w_q) == 7 * LAYERS + expert * 7 * LAYERS * n_steps, len(w_q)
     print(f"[nncf_ptq] {len(scope)} weights INT8 per channel ({len(w_q)} calls), {len(a_q)} A quantizers per tensor, {len(sq)} SmoothQuant")
     return mods
+
+
+def check_nncf_hybrid(policy, run: dict) -> dict:
+    """check_nncf_ptq on the VLM (no quantizer on the expert) + check_nncf_wc on the expert, and nothing else compressed."""
+    from pi05_quant_scope import EXPERT_RE
+
+    decomp = check_nncf_wc(policy, run, EXPERT_RE, 7 * LAYERS)
+    assert len(decomp) == 7 * LAYERS, sorted(n for n in decomp if not re.match(EXPERT_RE, n.removesuffix(".weight")))[:3]
+    return check_nncf_ptq(policy, {**run, "scope": "vlm"}) | decomp
 
 
 def check_qvla(policy, run: dict) -> dict:

@@ -38,17 +38,21 @@ SmoothQuant._calculate_scale_and_ratio = staticmethod(_scale_and_ratio_f32)  # n
 _nodes_to_smooth = SmoothQuant._get_nodes_to_smooth_data  # noqa: SLF001
 
 
+def calib_inputs(policy: Pi05, n: int | None = None) -> list[dict]:
+    """Preprocessed calibration frames, noise as an input (as in the rollouts): sampled inside the model, NNCF sees
+    the first denoising step's expert layer-0 q/k/v input as a constant and leaves it unquantized."""
+    shape = (1, policy.config.chunk_size, policy.config.max_action_dim)
+    return [
+        {**policy._preprocessor(f.to(policy.device).to_dict()), NOISE: torch.randn(shape, device=policy.device)}  # noqa: SLF001
+        for f in calibration.frames(n)
+    ]
+
+
 def quantize(
     policy: Pi05, scope: str = "aligned", preset: str | None = None, sq_alpha: float = 0.95, target_device: str = "CPU"
 ) -> None:
     """``nncf.quantize`` ``policy.model`` on the calibration frames; ``scope`` is ``aligned`` or ``vlm``."""
-    # Noise as an input (as in the rollouts): sampled inside the model, NNCF sees the first denoising step's
-    # expert layer-0 q/k/v input as a constant and leaves it unquantized.
-    shape = (1, policy.config.chunk_size, policy.config.max_action_dim)
-    calib = [
-        {**policy._preprocessor(f.to(policy.device).to_dict()), NOISE: torch.randn(shape, device=policy.device)}  # noqa: SLF001
-        for f in calibration.frames()
-    ]
+    calib = calib_inputs(policy)
     print(f"[nncf_ptq] scope={scope} preset={preset} sq_alpha={sq_alpha} on {len(calib)} calib frames", flush=True)
     wrapped, ignored = scope_ignored(policy.model, calib[0], SCOPES[scope], weighted_only=False)
     # NNCF 3.4 SmoothQuant does not get the ignored scope: it would also smooth the vision tower.

@@ -25,3 +25,9 @@ VLM_RE = (
     r"^paligemma_with_expert\.paligemma\.model\.language_model\.layers\.\d+\."
     r"(self_attn\.[qkvo]_proj|mlp\.(gate|up|down)_proj)$"
 )
+
+# The action-expert half of ALIGNED_RE.
+EXPERT_RE = (
+    r"^paligemma_with_expert\.gemma_expert\.model\.layers\.\d+\."
+    r"(self_attn\.[qkvo]_proj|mlp\.(gate|up|down)_proj)$"
+)
