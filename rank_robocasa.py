@@ -20,7 +20,7 @@ DEFAULTS = {
     "task": "atomic_seen",  # RoboCasaTaskGroup value, or comma-separated task names
     "split": None,  # None: the group's own ("target" for atomic_seen); pretrain | target | all
     "num_episodes": 50,  # per task; episode ep resets with seed + ep
-    "obj_registries": ["lightwheel"],  # objaverse needs the extra asset download
+    "obj_registries": ["objaverse", "lightwheel"],  # robocasa's default; lightwheel alone crashes PickPlace* tasks
     "prompt": "lang",  # lang: ep_meta["lang"] (the gym's); task: the class name (the training set's tasks)
 }
 # the checkpoint's layout, read from its normalizer stats (policy_preprocessor_step_3_*.safetensors), NOT the
@@ -103,7 +103,11 @@ def runner(policy, cfg: dict, out: Path, job: str, source: str | None):
     play = rank_libero.play(policy, SimpleNamespace(gyms=envs, max_steps=None, frame_key=list(CAMS)), cfg, out, job)
 
     def run(cases: list[str]):
-        for case, record in play(cases):
+        for case in cases:
+            try:  # a crashing case (scene sampling, unstable sim) is recorded, not fatal for the whole run
+                [(_, record)] = play([case])
+            except Exception as exc:  # noqa: BLE001
+                record = {"error": f"{type(exc).__name__}: {exc}"}
             envs[int(case.split("/")[0])].close()  # one MuJoCo kitchen (~1 GB) at a time; reset rebuilds it
             yield case, record
 
