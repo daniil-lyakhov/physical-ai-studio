@@ -1,0 +1,59 @@
+# G2 on SO-101 Bench MMRV sim2real set (45 trials): INT4 weight-only, aligned scope. Same runs as ../g2_w4a16.toml.
+# Calibration: 512 frames of the checkpoint's training set (calibration.SO101, streamed once, then cached).
+# Setup: so101_bench_plan.md step 0 (~/IsaacLab). Shares out_dir with g4_mmrv.toml: fp is played once.
+# Run from the repo root: env/bin/python pi05_quant_rank.py int8_research/so101/g2_mmrv.toml
+benchmark = "so101"
+checkpoint = "5hadytru/so101_bench_pi05"
+tasks = "tasks/mmrv_eval.jsonl"
+layouts = "tasks/layouts/mmrv_eval_layouts.jsonl"
+num_episodes = 45        # all of them
+round_size = 15
+seed = 42
+alpha = 0.05
+out_dir = "int8_research/so101/runs_mmrv"
+gpus = [0, 1, 2, 3]      # 6 runs: one resident worker per GPU, the extra two wait for a free GPU
+sims_per_gpu = 2
+so101_root = "so101_bench"
+isaaclab_sh = "~/IsaacLab/isaaclab.sh"
+save_video = "none"
+sequential_load = true
+
+[[run]]
+name = "fp"
+
+[[run]]
+name = "g2_nncf_int4_sym"        # RTN, per-channel
+method = "nncf_wc"
+mode = "int4_sym"
+group_size = -1
+all_layers = true                # else the last aligned layer falls back to int8
+aligned = true
+
+[[run]]
+name = "g2_nncf_int4_sym_g128_awq_se"   # finer granularity (group 128): not strictly comparable, NNCF's best torch recipe
+method = "nncf_wc"
+mode = "int4_sym"
+group_size = 128
+awq = true
+scale_estimation = true
+all_layers = true
+aligned = true
+
+[[run]]
+name = "g2_qvla_w4"              # avg 4 bits: some channels at 8/16, some pruned
+method = "qvla"
+target_avg_bits = 4.0
+aligned = true
+
+[[run]]
+name = "g2_quantvla_w4"
+method = "quantvla"
+weight_bits = 4
+act_bits = 0
+aligned = true
+
+[[run]]
+name = "g2_omega_w4"
+method = "omega_qvla"
+w_bits = 4
+a_bits = 16
