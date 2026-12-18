@@ -211,12 +211,21 @@ class RoboCasa(BucketSort):
     NAME = "robocasa"
     REPO, REVISION = "lerobot/robocasa_target_human_unified", "a1c7cba1a128f5dd8d3084012ba366d10ce174d9"
     CAMERAS = ("robot0_agentview_left", "robot0_eye_in_hand", "robot0_agentview_right")  # the checkpoint's order
+    # dataset state is base_pos, base_quat, eef_pos, eef_quat, gripper; the checkpoint's is eef_pos, eef_quat, base_pos,
+    # base_quat, gripper (rank_robocasa.STATE_ORDER)
+    STATE_PERM = [7, 8, 9, 10, 11, 12, 13, 0, 1, 2, 3, 4, 5, 6, 14, 15]
 
     @staticmethod
     def groups(episodes: list[dict]) -> dict[str, list[dict]]:
         out = {}
         for e in episodes:
             out.setdefault(e["tasks"][0], []).append(e)
+        return out
+
+    def frames(self, n: int) -> list[Observation]:  # the cache keeps the dataset's raw layout
+        out = super().frames(n)
+        for o in out:
+            o.state = o.state[..., self.STATE_PERM]
         return out
 
 

@@ -23,21 +23,22 @@ DEFAULTS = {
     "obj_registries": ["lightwheel"],  # objaverse needs the extra asset download
     "prompt": "lang",  # lang: ep_meta["lang"] (the gym's); task: the class name (the training set's tasks)
 }
-# the checkpoint's layout (its config.json / the dataset's info.json); camera order is the preprocessor's image order
+# the checkpoint's layout, read from its normalizer stats (policy_preprocessor_step_3_*.safetensors), NOT the
+# calibration dataset's (base first; calibration.RoboCasa permutes its states); camera order is the preprocessor's
 CAMS = ("robot0_agentview_left", "robot0_eye_in_hand", "robot0_agentview_right")
 STATE_ORDER = (
-    ("base_position", 3),
-    ("base_rotation", 4),
     ("end_effector_position_relative", 3),
     ("end_effector_rotation_relative", 4),
+    ("base_position", 3),
+    ("base_rotation", 4),
     ("gripper_qpos", 2),
 )
 ACTION_ORDER = (
-    ("base_motion", 4),
-    ("control_mode", 1),
     ("end_effector_position", 3),
     ("end_effector_rotation", 3),
     ("gripper_close", 1),
+    ("base_motion", 4),
+    ("control_mode", 1),
 )
 PROBE = (CAMS, 16, "CloseFridge")
 CALIBRATION = "robocasa"  # calibration.RoboCasa: the checkpoint's training set
