@@ -75,7 +75,8 @@ DEFAULTS = {
     "out_dir": "pi05_quant_rank",
     # which rollouts get a video: all | successes | failures | none (where: see the benchmark module)
     "save_video": "all",
-    "sequential_load": False,  # workers load and quantize the model one at a time (host RAM peaks there)
+    # at most N workers load and quantize the model at once (host RAM peaks there); true: 1, false: no limit
+    "sequential_load": False,
 }
 
 
@@ -174,9 +175,33 @@ def stage(job: str, what: str):
     print(f"{time.strftime('%H:%M:%S')} [{job}] {what}: done in {time.monotonic() - t:.0f} s", flush=True)
 
 
+@contextlib.contextmanager
+def load_slot(out: Path, slots: int, job: str):
+    """Hold one of ``slots`` file locks ``out/.load<i>.lock`` (0: no limit); freed on close, also if the worker dies."""
+    if not slots:
+        yield
+        return
+
+    def take():
+        for i in range(slots):
+            f = (out / f".load{i}.lock").open("w")
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return f
+            except BlockingIOError:
+                f.close()
+        return None
+
+    with stage(job, f"waiting for a load slot ({slots} at once)"):
+        while (lock := take()) is None:
+            time.sleep(2)
+    with lock:
+        yield
+
+
 def serve(run: dict, cfg: dict, out: Path, job: str, source: str | None) -> None:
     """Worker: load and quantize once, then evaluate the case batches read from stdin (a JSON list per line)."""
-    # Die with the sweep: an orphan would keep its GPU and .load.lock while it loads/quantizes.
+    # Die with the sweep: an orphan would keep its GPU and load slot while it loads/quantizes.
     # Not PR_SET_PDEATHSIG: that fires when the parent *thread* exits, i.e. at the end of every GpuPool.run round.
     parent = os.getppid()
 
@@ -191,10 +216,7 @@ def serve(run: dict, cfg: dict, out: Path, job: str, source: str | None) -> None
     bench = benchmark_module(cfg["benchmark"])
     bench.prepare()
 
-    with (out / ".load.lock").open("w") as lock:
-        if cfg["sequential_load"]:
-            with stage(job, "waiting for .load.lock (sequential_load)"):
-                fcntl.flock(lock, fcntl.LOCK_EX)  # released on close, also if the worker dies
+    with load_slot(out, int(cfg["sequential_load"]), job):
         with stage(job, f"loading {cfg['checkpoint']}"):
             policy = load_policy(cfg)
         gpu = os.environ.get("CUDA_VISIBLE_DEVICES")

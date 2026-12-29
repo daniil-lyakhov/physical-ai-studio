@@ -12,6 +12,8 @@ import base64
 import json
 import os
 import sys
+import threading
+import time
 import urllib.request
 from types import SimpleNamespace
 
@@ -19,7 +21,7 @@ import pytest
 
 import rank_so101
 import real2sim_server
-from pi05_quant_rank import load_config
+from pi05_quant_rank import load_config, load_slot
 
 ROWS = [{"trial_id": t, "ood_key": "id" if t < 3 else "ood", "instruction": f"task {t}"} for t in (1, 2, 3, 4)]
 
@@ -45,6 +47,29 @@ def test_config_cases_identity(root):
     assert cfg["sims_per_gpu"] == 2 and cfg["n_action_steps"] == 30 and cfg["save_video"] == "none"
     assert rank_so101.cases(cfg) == [["1", None], ["2", None], ["3", None]]
     assert set(rank_so101.identity(cfg)) == {"tasks", "layouts", "action_horizon"}
+
+
+def test_load_slot(tmp_path):
+    """sequential_load = 2: never more than 2 workers in the load section (flock per open file, so threads work)."""
+    inside, peak, lock = [0], [0], threading.Lock()
+
+    def worker(i):
+        with load_slot(tmp_path, 2, f"w{i}"):
+            with lock:
+                inside[0] += 1
+                peak[0] = max(peak[0], inside[0])
+            time.sleep(0.3)
+            with lock:
+                inside[0] -= 1
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert peak[0] == 2
+    with load_slot(tmp_path, 0, "free"):  # false: no lock at all
+        pass
 
 
 class FakePolicy:
