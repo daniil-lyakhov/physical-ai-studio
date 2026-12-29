@@ -125,18 +125,24 @@ def test_runner(root, monkeypatch):
 
 
 def test_runner_ssh(root, monkeypatch):
-    """sim_ssh: the policy port tunnelled with ssh -R, tasks over stdin, sim-side paths; one sim_gpus slot per worker."""
+    """sim_ssh: policy port via ssh -R, tasks over stdin, sim-side paths, dataset copied back; one sim_gpus slot per worker."""
+    (root / "vm" / "dataset").mkdir(parents=True)
+    (root / "vm" / "dataset" / "ep0.mp4").write_text("video")
     (root / "bin").mkdir()
-    (root / "bin" / "ssh").write_text('#!/bin/bash\nprintf "%s\\n" "$@" >> "$CALLS"; cat >> "$CALLS.stdin"\n')
+    (root / "bin" / "ssh").write_text(
+        '#!/bin/bash\necho "$*" >> "$CALLS"\n'
+        'case "${@: -1}" in *"cat >"*) cat >> "$CALLS.stdin";; tar*) tar -C "$VM" -cf - dataset;; esac\n'
+    )
     (root / "bin" / "ssh").chmod(0o755)
     monkeypatch.setenv("PATH", f"{root / 'bin'}:{os.environ['PATH']}")
     monkeypatch.setenv("CALLS", str(root / "calls"))
+    monkeypatch.setenv("VM", str(root / "vm"))
     monkeypatch.delitem(sys.modules, "task_generation", raising=False)
     monkeypatch.setattr(sys, "path", list(sys.path))
     monkeypatch.setattr(rank_so101, "_HELD", [])
     monkeypatch.setattr(real2sim_server, "serve", lambda policy, info, parse: (None, "http://127.0.0.1:1234"))
     cfg = rank_so101.DEFAULTS | {"so101_root": str(root), "seed": 42, "sims_per_gpu": 1, "sim_ssh": "vm",
-                                 "sim_root": "/vm/so101", "sim_gpus": [0, 0]}  # fmt: skip
+                                 "sim_root": "/vm/so101", "sim_gpus": [0, 0], "save_video": "all"}  # fmt: skip
     policy = SimpleNamespace(config=SimpleNamespace(num_inference_steps=10))
 
     run_a = rank_so101.runner(policy, cfg, root / "out", "a", None)
@@ -145,14 +151,15 @@ def test_runner_ssh(root, monkeypatch):
         rank_so101.runner(policy, cfg, root / "out", "c", None)
     list(run_a(["1"])), list(run_b(["2"]))
 
-    calls = (root / "calls").read_text().splitlines()
-    ssh = ["-o", "BatchMode=yes", "-o", "ExitOnForwardFailure=yes", "-R", "127.0.0.1:1234:127.0.0.1:1234", "vm"]
-    assert calls[:7] == ssh and calls[8:15] == ssh
-    script = calls[7]
-    assert script.startswith("mkdir -p /tmp/so101_rank/a/1_1 && cat > /tmp/so101_rank/a/1_1/tasks.jsonl && cd /vm/so101 && ")
-    assert "--episodes_jsonl /tmp/so101_rank/a/1_1/tasks.jsonl" in script and script.endswith(" < /dev/null")
-    assert "--policy_host 127.0.0.1" in script and "--episode_layouts_jsonl /vm/so101/tasks/layouts" in script
-    assert "--device cuda:0" in script and "--device cuda:0" in calls[15]
+    sim, tar, rm = (root / "calls").read_text().splitlines()[:3]
+    work = "/tmp/so101_rank/a/1_1"
+    assert sim.startswith("-o BatchMode=yes -o ExitOnForwardFailure=yes -R 127.0.0.1:1234:127.0.0.1:1234 vm ")
+    assert f"rm -rf {work} && mkdir -p {work} && cat > {work}/tasks.jsonl && cd /vm/so101 && " in sim
+    assert f"--episodes_jsonl {work}/tasks.jsonl" in sim and f"--repo_root {work}/dataset" in sim
+    assert "--policy_host 127.0.0.1" in sim and "--episode_layouts_jsonl /vm/so101/tasks/layouts" in sim
+    assert "--device cuda:0" in sim and sim.endswith(" < /dev/null")
+    assert tar == f"-n -o BatchMode=yes vm tar -C {work} -cf - dataset" and rm == f"-n -o BatchMode=yes vm rm -rf {work}"
+    assert (root / "out" / "a" / "so101" / "1_1" / "dataset" / "ep0.mp4").read_text() == "video"
     assert [json.loads(r)["trial_id"] for r in (root / "calls.stdin").read_text().splitlines()] == [1, 2]
 
 
