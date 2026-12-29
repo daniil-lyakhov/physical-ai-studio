@@ -1,0 +1,81 @@
+# G2 + G4 + G7 on SO-101 Bench val (135 trials, 15 task-family x object-split cells), vs FP: the runs of g2_val.toml,
+# g4_val.toml and g7_val.toml in one sweep. Policies on ikvensx002 (8x A100: no RT cores, so no Isaac Sim there);
+# sims in the isaac580 VM on workstation06 (3x RTX 3090), reached as `ssh isaac580` through a reverse tunnel.
+# Calibration: 512 frames of the checkpoint's training set (calibration.SO101, streamed once, then cached).
+# Setup: vm_so101_plan.md "Phase E". Run on ikvensx002 from the repo root:
+#   env/bin/python pi05_quant_rank.py int8_research/so101/g2_g4_g7_val_vm.toml
+benchmark = "so101"
+checkpoint = "5hadytru/so101_bench_pi05"
+tasks = "tasks/val_set.jsonl"
+layouts = "tasks/layouts/val_set_layouts.jsonl"
+num_episodes = 135       # all of them
+round_size = 20
+seed = 42
+alpha = 0.05
+correction = "none"
+out_dir = "/Data/dlyakhov/int8_research/so101/runs_val_g2_g4_g7"
+gpus = [0, 1, 2, 3, 4, 5, 6, 7]   # 8 runs, one resident worker per A100
+sims_per_gpu = 1
+so101_root = "so101_bench"       # a plain clone on ikvensx002 (tasks + scripts/task_generation.py; no assets, no Isaac)
+save_video = "all"               # LeRobot dataset of every episode, recorded in the VM, copied back to out_dir
+sequential_load = 4              # workers loading/quantizing at once: ~45 GB host RAM each, ikvensx002 has 251 GB
+sim_ssh = "isaac580"
+sim_root = "/home/dlyakhov/Projects/physical-ai-studio/so101_bench"   # VM paths
+isaaclab_sh = "/home/dlyakhov/IsaacLab/isaaclab.sh"
+isaac_venv = "/home/dlyakhov/IsaacLab/env_isaaclab"
+sim_gpus = [0, 1, 2, 0, 1, 2, 0, 1]   # 8 sims on the VM's 3 GPUs
+
+[[run]]
+name = "fp"
+
+# G2: INT4 weight-only, aligned scope
+
+[[run]]
+name = "g2_nncf_int4_sym"        # RTN, per-channel
+method = "nncf_wc"
+mode = "int4_sym"
+group_size = -1
+all_layers = true                # else the last aligned layer falls back to int8
+aligned = true
+
+[[run]]
+name = "g2_nncf_int4_sym_g128_awq_se"   # finer granularity (group 128): not strictly comparable, NNCF's best torch recipe
+method = "nncf_wc"
+mode = "int4_sym"
+group_size = 128
+awq = true
+scale_estimation = true
+all_layers = true
+aligned = true
+
+[[run]]
+name = "g2_qvla_w4"              # avg 4 bits: some channels at 8/16, some pruned
+method = "qvla"
+target_avg_bits = 4.0
+aligned = true
+
+[[run]]
+name = "g2_quantvla_w4"
+method = "quantvla"
+weight_bits = 4
+act_bits = 0
+aligned = true
+
+[[run]]
+name = "g2_omega_w4"
+method = "omega_qvla"
+w_bits = 4
+a_bits = 16
+
+# G4: INT8 weights + INT8 activations
+
+
+[[run]]
+name = "g4_nncf_w8a8_sq"
+method = "nncf_ptq"
+scope = "aligned"
+
+[[run]]
+name = "g4_nncf_w8a8_sq_vlm"
+method = "nncf_ptq"
+scope = "vlm"

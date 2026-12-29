@@ -1,0 +1,42 @@
+# G4 on RoboCasa atomic_seen (18 tasks): INT8 weights + INT8 activations, vs FP. Same runs as ../g4_w8a8.toml.
+# Calibration: 512 frames of the checkpoint's training set (calibration.RoboCasa, streamed once, then cached).
+# Setup: robocasa_eval_plan.md Phase 0 (env-robocasa). Shares out_dir with g2_atomic_seen.toml: fp is played once.
+# Run from the repo root: MUJOCO_GL=egl env-robocasa/bin/python pi05_quant_rank.py int8_research/robocasa/g4_atomic_seen.toml
+benchmark = "robocasa"
+task = "atomic_seen"
+num_episodes = 50        # per task: all 900 cases; the sweep stops earlier only if every pair is decided
+round_size = 18
+seed = 42
+alpha = 0.1
+out_dir = "int8_research/robocasa/runs_atomic_seen"
+gpus = [0, 1, 2, 3, 4]   # 5 runs: one resident worker per GPU, each quantizes once
+save_video = "all"
+sequential_load = true
+
+[[run]]
+name = "fp"
+
+[[run]]
+name = "g4_quantvla_w8a8"
+method = "quantvla"
+weight_bits = 8
+act_bits = 8
+block_size = 64
+aligned = true
+
+[[run]]
+name = "g4_omega_w8a8"
+method = "omega_qvla"
+w_bits = 8
+a_bits = 8
+block = 64
+
+[[run]]
+name = "g4_nncf_w8a8_sq"
+method = "nncf_ptq"
+scope = "aligned"
+
+[[run]]
+name = "g4_nncf_w8a8_sq_vlm"
+method = "nncf_ptq"
+scope = "vlm"

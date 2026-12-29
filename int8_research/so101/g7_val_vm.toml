@@ -1,0 +1,44 @@
+# g7_val.toml with the sims in the isaac580 VM (driver 580, 3 GPUs): Isaac Sim's RTX renderer segfaults under host driver 595.
+# Policy servers: host GPU 0 (68:00, the only one not on vfio), reached by the sims through ssh -R. Sims: VM GPUs 0-2.
+# Setup: vm_so101_plan.md (VM up, `ssh isaac580` works without a password). Same out_dir as g7_val.toml.
+# Run from the repo root: env/bin/python pi05_quant_rank.py int8_research/so101/g7_val_vm.toml
+benchmark = "so101"
+checkpoint = "5hadytru/so101_bench_pi05"
+tasks = "tasks/val_set.jsonl"
+layouts = "tasks/layouts/val_set_layouts.jsonl"
+num_episodes = 135       # all of them
+round_size = 20
+seed = 42
+alpha = 0.05
+correction = "none"
+out_dir = "int8_research/runs_so101_val"
+gpus = [0, 0, 0]         # 3 workers on host GPU 0; the 4th run waits for a free slot
+sims_per_gpu = 1
+so101_root = "so101_bench"
+isaaclab_sh = "~/IsaacLab/isaaclab.sh"   # VM paths: same home, repo virtiofs-mounted at the same path
+save_video = "none"
+sequential_load = true
+sim_ssh = "isaac580"
+sim_gpus = [0, 1, 2]
+
+[[run]]
+name = "fp"
+
+[[run]]
+name = "g4_nncf_w8a8_sq_vlm"
+method = "nncf_ptq"
+scope = "vlm"
+
+[[run]]
+name = "g7_vlm_w8a8_expert_int8"
+method = "nncf_hybrid"
+mode = "int8_asym"
+
+[[run]]
+name = "g7_vlm_w8a8_expert_int4_g128_awq_se"
+method = "nncf_hybrid"
+mode = "int4_sym"
+group_size = 128
+awq = true
+scale_estimation = true
+all_layers = true

@@ -1,0 +1,32 @@
+# G7 on LIBERO-MAX Lite: hybrid, VLM W8A8 + expert weight-only. Same runs as g7_hybrid.toml.
+# Setup: ../LIBERO-MAX with .deps/ prepared (its docs/RUNTIME_INTEGRATION.md, section 1).
+# Shares out_dir with g4_max.toml: the g4_nncf_w8a8_sq_vlm reference (expert bf16) is played once.
+# Run from the repo root: env/bin/python pi05_quant_rank.py int8_research/g7_max.toml
+benchmark = "libero_max"
+libero_max_root = "../LIBERO-MAX"
+manifest = "benchmark/lite/libero_max_lite.json"   # Base/Dynamic pairs, ranked on Dynamic
+sources = ["plus"]                # 560 of Lite's 800 pairs; one worker per run. Add "pro" later to play the rest
+query_interval = 5
+seed = 42
+alpha = 0.05
+correction = "none"
+out_dir = "int8_research_max/runs_max_g7"
+gpus = [0, 1]
+sequential_load = true            # one worker loads and quantizes the model at a time: 4 at once ran out of host RAM
+
+[[run]]
+name = "fp"                        # played once: reuses fp.plus.jsonl in out_dir
+
+[[run]]
+name = "g7_vlm_w8a8_expert_int8"
+method = "nncf_hybrid"
+mode = "int8_asym"
+
+[[run]]
+name = "g7_vlm_w8a8_expert_int4_g128_awq_se"
+method = "nncf_hybrid"
+mode = "int4_sym"
+group_size = 128
+awq = true
+scale_estimation = true
+all_layers = true

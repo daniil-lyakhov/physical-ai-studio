@@ -1,0 +1,39 @@
+# G4 on LIBERO-MAX Lite: INT8 weights + INT8 activations. Same runs as g4_w8a8.toml.
+# Setup: ../LIBERO-MAX with .deps/ prepared (its docs/RUNTIME_INTEGRATION.md, section 1).
+# Run from the repo root: env/bin/python pi05_quant_rank.py int8_research/g4_max.toml
+benchmark = "libero_max"
+libero_max_root = "../LIBERO-MAX"
+manifest = "benchmark/lite/libero_max_lite.json"   # Base/Dynamic pairs, ranked on Dynamic
+sources = ["plus"]                # 560 of Lite's 800 pairs; one worker per run. Add "pro" later to play the rest
+query_interval = 5
+seed = 42
+alpha = 0.1
+out_dir = "int8_research_max/runs_max_g4"
+gpus = [0, 1, 2, 3]               # 5 jobs > 4 GPUs: workers restart (and requantize) every round
+sequential_load = true            # one worker loads and quantizes the model at a time: 4 at once ran out of host RAM
+
+
+[[run]]
+name = "g4_quantvla_w8a8"
+method = "quantvla"
+weight_bits = 8
+act_bits = 8
+block_size = 64
+aligned = true
+
+[[run]]
+name = "g4_omega_w8a8"
+method = "omega_qvla"
+w_bits = 8
+a_bits = 8
+block = 64
+
+[[run]]
+name = "g4_nncf_w8a8_sq"
+method = "nncf_ptq"
+scope = "aligned"
+
+[[run]]
+name = "g4_nncf_w8a8_sq_vlm"
+method = "nncf_ptq"
+scope = "vlm"
