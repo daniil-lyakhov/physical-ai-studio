@@ -1,0 +1,22 @@
+# Phase E smoke test (vm_so101_plan.md): fp only, 3 trials, 1 A100 on ikvensx002 -> 1 sim in the isaac580 VM, videos copied back.
+# Run on ikvensx002 from the repo root: env/bin/python pi05_quant_rank.py int8_research/so101/test_fp_vm.toml
+benchmark = "so101"
+checkpoint = "5hadytru/so101_bench_pi05"
+tasks = "tasks/val_set.jsonl"
+layouts = "tasks/layouts/val_set_layouts.jsonl"
+num_episodes = 3
+round_size = 3
+seed = 42
+out_dir = "/Data/dlyakhov/int8_research/so101/runs_test_fp_vm"
+gpus = [0]
+sims_per_gpu = 1
+so101_root = "so101_bench"
+save_video = "all"
+sim_ssh = "isaac580"
+sim_root = "/home/dlyakhov/Projects/physical-ai-studio/so101_bench"
+isaaclab_sh = "/home/dlyakhov/IsaacLab/isaaclab.sh"
+isaac_venv = "/home/dlyakhov/IsaacLab/env_isaaclab"
+sim_gpus = [0]
+
+[[run]]
+name = "fp"

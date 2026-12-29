@@ -152,7 +152,8 @@ can reach ikvensx002, so workstation06 opens a reverse tunnel and ikvensx002 see
 3. ikvensx002 repo (`~/dlyakhov/physical-ai-studio`): pull this branch; `git clone https://github.com/5hadytru/so101_bench`
    and `git -C so101_bench checkout 470e09e2` (same tasks/layouts as the VM; no assets, no Isaac).
 4. Check from ikvensx002: `ssh -o BatchMode=yes isaac580 nvidia-smi -L` lists 3 GPUs.
-5. Test with `num_episodes = 3`, watch `ssh isaac580 'nvidia-smi; free -g'` (8 sims on 3x 24 GB, 54 GiB RAM, 24 vCPU:
+5. Smoke test: `env/bin/python pi05_quant_rank.py int8_research/so101/test_fp_vm.toml` (fp, 3 trials, 1 sim, videos);
+   then watch `ssh isaac580 'nvidia-smi; free -g'` during a bigger run (8 sims on 3x 24 GB, 54 GiB RAM, 24 vCPU:
    unverified; if short, drop `sim_gpus` to 6 slots and `gpus` to 6). Then the full run:
    `env/bin/python pi05_quant_rank.py int8_research/so101/g2_g4_g7_val_vm.toml`.
 
